@@ -28,11 +28,13 @@ export function catalogOf({ models }) {
 
 export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
   let lifetime = new AbortController()
+  let useBreakpoint = true
   let catalog, loading
 
   function reset() {
     lifetime.abort(new AuthError('ChatGPT 登录状态已改变，请检查登录后重新发起任务。'))
     lifetime = new AbortController()
+    useBreakpoint = true
     loading = catalog = undefined
   }
 
@@ -92,8 +94,24 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
     stream(body, signal, task) {
       if (!catalog?.some(m => m.id === body.model)) throw new Error('请重新选择可用模型。')
       const combined = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal
-      return authorized(combined, (client, signal) =>
-        client.responses.create(body, { signal, timeout: 300_000 }), task)
+      return authorized(combined, async (client, signal) => {
+        const [first, ...rest] = body.input
+        const options = { signal, timeout: 300_000 }
+        // Keep the implicit history breakpoint. Also mark the reusable leading
+        // instructions, without changing retention or sending a session identifier.
+        if (useBreakpoint && body.model === 'gpt-6.3-astra' && first?.role === 'developer' &&
+            typeof first.content === 'string' && first.content.length >= 4096) {
+          const content = [{ type: 'input_text', text: first.content, prompt_cache_breakpoint: { mode: 'explicit' } }]
+          try {
+            return await client.responses.create({ ...body, input: [{ ...first, content }, ...rest] }, options)
+          } catch (error) {
+            signal.throwIfAborted()
+            if (error.status !== 400 || !/prompt_cache_breakpoint/.test(error.param + ' ' + error.message)) throw error
+            useBreakpoint = false
+          }
+        }
+        return client.responses.create(body, options)
+      }, task)
     },
   }
 }

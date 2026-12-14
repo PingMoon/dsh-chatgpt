@@ -118,6 +118,36 @@ test('a DSH cancellation reaches the pending SDK request without retry', { timeo
   assert.equal(requests[1].signal.aborted, true)
 })
 
+test('Astra can reuse a long instruction prefix with implicit caching still enabled', async () => {
+  const model = 'gpt-6.3-astra'
+  const system = 'Stable context. '.repeat(650)
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
+  const client = setup(() => completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  await client.adapter.listModels()
+  await client.run({ model, system })
+  const body = client.requests[1].body
+  assert.deepEqual(body.input[0], { role: 'developer', content: [
+    { type: 'input_text', text: system, prompt_cache_breakpoint: { mode: 'explicit' } },
+  ] })
+  assert.deepEqual(body.input[1], { role: 'user', content: 'Read' })
+  assert.ok(!body.prompt_cache_options && !body.prompt_cache_retention && !body.prompt_cache_key && !body.store)
+})
+
+test('a rejected cache marker falls back once before streaming, without dropping any messages', async () => {
+  const model = 'gpt-6.3-astra', system = 'Long instruction. '.repeat(650)
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
+  const client = setup(({body}) => Array.isArray(body.input[0].content)
+    ? Response.json({ error: { param: 'input[0].content[0].prompt_cache_breakpoint', message: 'unsupported' } }, { status: 400 })
+    : completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  await client.adapter.listModels()
+  await client.run({ model, system })
+  await client.run({ model, system })
+  assert.equal(client.requests.length, 4)
+  for (const { body } of client.requests.slice(2)) {
+    assert.deepEqual(body.input, [{ role: 'developer', content: system }, { role: 'user', content: 'Read' }])
+  }
+})
+
 test('catalog refresh keeps the last good selection available until a new catalog replaces it', async () => {
   let discover = () => Response.json(catalog)
   const { adapter, provider, run } = setup(() => completed({ type: 'message', content: [{ text: 'OK' }] }),

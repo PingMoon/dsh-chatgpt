@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import OpenAI from 'openai'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { AuthError } from './auth.mjs'
+import { projectSdk } from './ptc.mjs'
 import {
   LlmAdapter, LlmError, offloadedImageText, projectOffloadedImages, requestImageHandleText, resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm'
@@ -34,7 +35,7 @@ async function imagesFor(adapter, options) {
 
 function history({ messages, system, model }, images, access) {
   const input = system ? [{ role: 'developer', content: system }] : []
-  for (const { role, content, source, toolCallId, isError } of messages) {
+  for (const { role, content, source, toolCallId, isError } of projectSdk(messages)) {
     if (content.some(b => b.type === 'file')) {
       throw new LlmError('DSH 未能将附件转换为文件引用。请重新添加文件。', 'UNSUPPORTED_CONTENT')
     }
@@ -123,7 +124,10 @@ function usageOf(usage) {
   const { input_tokens: input, output_tokens: output } = usage
   const cached = usage.input_tokens_details?.cached_tokens ?? 0
   if (![input, output, cached].every(n => Number.isSafeInteger(n) && n >= 0) || cached > input) return
-  return { inputTokens: input - cached, cacheReadTokens: cached, outputTokens: output,
+  const written = usage.input_tokens_details?.cache_write_tokens
+  const writes = Number.isSafeInteger(written) && written > 0 && written <= input - cached ? written : 0
+  return { inputTokens: input - cached - writes, cacheReadTokens: cached,
+    ...(writes && { cacheWriteTokens: writes }), outputTokens: output,
     totalTokens: input + output, reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? 0 }
 }
 

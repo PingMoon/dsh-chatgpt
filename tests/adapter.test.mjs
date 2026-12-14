@@ -79,6 +79,15 @@ test('no inference before authorization or after cancellation', async () => {
   assert.equal(sent, false)
 })
 
+test('DSH input, cache writes and cache reads are disjoint', async () => {
+  const event = complete([call])
+  event.response.usage.input_tokens_details.cache_write_tokens = 6
+  const adapter = new ChatGPTAdapter({ allow() {}, async *stream() { yield event } })
+  const { usage } = await assemble(adapter, options)
+  assert.deepEqual(usage, { inputTokens: 2, cacheReadTokens: 4, cacheWriteTokens: 6, outputTokens: 8,
+    totalTokens: 20, reasoningTokens: 3 })
+})
+
 test('reject truncated streams, invalid calls, and redact upstream failures', async () => {
   for (const [events, code] of [
     [[{ type: 'response.output_item.done', item: call, output_index: 0 }], 'STREAM_CLOSED'],
@@ -105,6 +114,69 @@ test('all system messages map to developer, including after user input', async (
   } })
   await assemble(adapter, { ...options, system: 'First', messages: [...options.messages, createSystemMessage('Last')] })
   assert.deepEqual(body.input.map(m => m.role), ['developer', 'developer', 'developer', 'user', 'developer'])
+})
+
+function sdkMessage(names, update = false) {
+  const args = names.map(n => '  /** ' + n + ' documentation */\n  ' + n + ': {\n    file: string;\n  };').join('\n')
+  const outputs = names.map(n => '  ' + n + ': {\n    ok: boolean;\n  };').join('\n')
+  const sdk = 'Use run_code.\n\ninterface ToolArgsMap {\n' + args + '\n}\n\ninterface ToolOutputMap {\n'
+    + outputs + '\n}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare const tools: {};'
+  const preceding = update ? 'The following replaces the earlier instructions from tools:sdk.' : 'Initial policy.'
+  return { role: 'system', content: [text(preceding), text(sdk), text('Other policy.')],
+    source: { kind: 'system-prompt', sections: [
+      { name: 'tools:sdk', state: 'active', contentIndex: 1, ...(update && { noticeIndex: [0] }) },
+      { name: 'other', state: 'active', contentIndex: 2 },
+    ] } }
+}
+
+async function sentInput(messages) {
+  let input
+  const adapter = new ChatGPTAdapter({ allow() {}, async *stream(request) {
+    input = request.input
+    yield complete([call])
+  } })
+  await assemble(adapter, { ...options, messages })
+  return input
+}
+
+test('DSH PTC adds and retires bindings without rewriting earlier prompts or duplicating unchanged tools', async () => {
+  const base = ['read', 'write', 'bash', 'apply_patch', 'skill', 'edit']
+  const expanded = [...base, 'document_render']
+  const messages = [sdkMessage(base), options.messages[2], sdkMessage(expanded, true),
+    sdkMessage(base, true), sdkMessage(expanded, true)]
+  const original = structuredClone(messages)
+  const input = await sentInput(messages)
+  assert.deepEqual(input.slice(0, 2), await sentInput(messages.slice(0, 2)))
+  assert.deepEqual(messages, original)
+  assert.ok(input[0].content.includes(messages[0].content[1].text))
+  for (const i of [2, 4]) {
+    assert.match(input[i].content, /document_render documentation/)
+    assert.equal(input[i].content.match(/document_render: /g).length, 2)
+    assert.doesNotMatch(input[i].content, /read documentation|replaces the earlier/)
+    assert.match(input[i].content, /Other policy/)
+  }
+  assert.match(input[3].content, /[Rr]emove.*document_render/)
+  assert.doesNotMatch(input[3].content, /document_render documentation/)
+})
+
+test('PTC uses complete declarations on reset, changed signatures, missing base or unknown structure', async () => {
+  const first = sdkMessage(['read', 'write', 'skill', 'bash', 'edit'])
+  const next = () => sdkMessage(['read', 'write', 'skill', 'bash', 'edit', 'extra'], true)
+  for (const mutate of [
+    m => { m.source.reset = true },
+    m => { m.content[1].text = m.content[1].text.replace('file: string', 'file: number') },
+    m => { m.content[1].text = m.content[1].text.replace('ToolOutputMap', 'NewMap') },
+    m => { m.content[0].text = 'New replacement rules' },
+    m => { m.source.sections[0].name = 'other-sdk' },
+    m => { m.role = 'user' },
+    m => { m.content[1].text = m.content[1].text.replace('Use run_code.', 'New policy.') },
+  ]) {
+    const item = next()
+    mutate(item)
+    assert.ok((await sentInput([first, item])).at(-1).content.includes(item.content[1].text))
+  }
+  const item = next()
+  assert.ok((await sentInput([item]))[0].content.includes(item.content[1].text))
 })
 
 test('cancelled tool stream never finishes as a successful call', async () => {
