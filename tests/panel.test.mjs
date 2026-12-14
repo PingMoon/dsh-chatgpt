@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { registerPanel } from '../src/panel.mjs'
-import { allowTurn } from '../src/index.mjs'
+import { createTurnGuard } from '../src/index.mjs'
 
 async function panel(actions) {
   let entry
@@ -63,19 +63,57 @@ test('unconfirmed revocation stops switching and does not mask a later login err
   assert.match(JSON.stringify(card.ui().notes), /撤销未确认/)
 })
 
-test('DSH owner turns with injected context pass, scheduled and delegated turns do not', () => {
-  const sessions = new Map([['main', { header: {} }], ['child', { header: { origin: 'subagent' } }]])
-  const user = source => ({ role: 'user', source })
-  const input = user({ kind: 'user', rpcId: 'test' })
-  const context = [user({ kind: 'runtime-context', form: 'snapshot' }),
-    user({ kind: 'skill-catalog', form: 'catalog' }), user({ kind: 'time-context', form: 'snapshot' })]
-  const verify = (next, extra) => allowTurn({ sessionId: 'main', messages: [input, ...next, ...context], ...extra }, sessions)
-  verify([])
-  verify([{ role: 'assistant' }, { role: 'tool' }])
-  verify([user({ kind: 'retry', rpcId: 'again' })])
-  for (const source of [{ kind: 'schedule' }, { kind: 'user' }, { kind: 'user', rpcId: 'share', principal: {} }]) {
-    assert.throws(() => verify([user(source)]), /主会话/)
+function loop(origin) {
+  const session = { header: { origin } }
+  const events = {}
+  const allow = createTurnGuard({
+    sessions: new Map([['main', session]]),
+    on(key, listener) { events[key] = listener },
+  })
+  const signal = new AbortController().signal
+  const verify = extra => allow({ sessionId: 'main', signal, ...extra })
+  const claim = (step, ...sources) => events['agent/pre-step']({
+    agent: { session }, signal, step, messages: sources.map(source => ({ role: 'user', source })),
+  }, () => 'enter')
+  return { claim, verify, end: () => events['session/event'](session, { type: 'turn/end' }) }
+}
+
+const owner = { kind: 'user', rpcId: 'owner' }
+
+test('DSH appending a PTC reset after a real prompt does not change the initiator', () => {
+  const { claim, verify, end } = loop()
+  const messages = [owner, { kind: 'runtime-context', form: 'snapshot' }, { kind: 'ptc-mode' },
+    { kind: 'time-context', form: 'snapshot' }].map(source => ({ role: 'user', source }))
+  assert.equal(claim(1, owner), 'enter')
+  verify({ messages })
+  claim(2)
+  verify({ messages: [...messages, { role: 'assistant' }, { role: 'tool' }] })
+  assert.throws(() => verify({ signal: new AbortController().signal }), /主会话/)
+  assert.throws(() => verify({ sessionId: 'unknown' }), /主会话/)
+  assert.throws(() => verify({ purpose: 'title' }), /主会话/)
+  end()
+  assert.throws(() => verify({ messages }), /主会话/)
+  claim(1, { kind: 'retry', rpcId: 'again' })
+  verify()
+})
+
+test('history, background input and other callers cannot authorize a turn', () => {
+  const { claim, verify } = loop()
+  const history = { messages: [{ role: 'user', source: owner }] }
+  claim(1)
+  assert.throws(() => verify(history), /主会话/)
+  for (const source of [{ kind: 'schedule' }, { kind: 'user' }, { ...owner, principal: {} }, { kind: 'ptc-mode' }]) {
+    claim(1, source)
+    assert.throws(() => verify(history), /主会话/)
+    claim(1, source, owner)
+    assert.throws(() => verify(history), /主会话/)
+    claim(1, owner)
+    claim(2, source)
+    assert.throws(() => verify(history), /主会话/)
   }
-  assert.throws(() => verify([], { sessionId: 'child' }), /主会话/)
-  assert.throws(() => verify([], { purpose: 'title' }), /主会话/)
+  for (const origin of ['subagent', 'side']) {
+    const child = loop(origin)
+    child.claim(1, owner)
+    assert.throws(() => child.verify(history), /主会话/)
+  }
 })

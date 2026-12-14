@@ -19,14 +19,27 @@ async function openBrowser(url) {
   await promisify(execFile)('/usr/bin/open', [url], { timeout: 15_000 })
 }
 
-export function allowTurn({ purpose, sessionId, messages }, sessions) {
-  const header = sessionId && sessions.get(sessionId)?.header
-  // DSH appends context, catalogs and workspace instructions as user messages.
-  const trigger = messages?.findLast(m => m.role === 'user'
-    && !['snapshot', 'catalog', 'instructions'].includes(m.source?.form))?.source
-  if (purpose || !header || ['subagent', 'side'].includes(header.origin)
-      || !['user', 'retry'].includes(trigger?.kind) || !trigger.rpcId || trigger.principal !== undefined) {
-    throw new LlmError('ChatGPT 仅用于本人在 DSH 主会话中发起的请求。', 'UNSUPPORTED_OPTION')
+export function createTurnGuard(ctx) {
+  // DSH passes the claimed inbox here, before adding user-role reminders like ptc-mode.
+  // A turn keeps one signal across tool steps and replaces it before the next turn.
+  const active = new WeakMap()
+  ctx.on('agent/pre-step', ({ agent, step, messages, signal }, next) => {
+    const session = agent.session
+    const ownerOnly = messages.every(({ source }) =>
+      ['user', 'retry'].includes(source?.kind) && source.rpcId && source.principal === undefined)
+    if (!ownerOnly || step === 1) active.delete(session)
+    if (step === 1 && ownerOnly && messages.length && signal) active.set(session, signal)
+    return next()
+  })
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/end') active.delete(session)
+  })
+  return ({ purpose, sessionId, signal }) => {
+    const session = sessionId && ctx.sessions.get(sessionId)
+    if (purpose || !session?.header || ['subagent', 'side'].includes(session.header.origin)
+        || !signal || active.get(session) !== signal) {
+      throw new LlmError('ChatGPT 仅用于本人在 DSH 主会话中发起的请求。', 'UNSUPPORTED_OPTION')
+    }
   }
 }
 
@@ -51,7 +64,7 @@ export function mount(ctx, io = {}) {
       try { return await provider.models() }
       catch { return [] }
     },
-    allow: options => allowTurn(options, ctx.sessions),
+    allow: createTurnGuard(ctx),
   })
   const registration = ctx.llm.registerAdapter([name], adapter)
   const changed = () => { if (!stopped) registration.replace([name]) }
