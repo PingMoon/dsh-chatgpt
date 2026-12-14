@@ -137,6 +137,25 @@ test('only an active local compact command or a bound turn can summarize', () =>
   assert.throws(() => s.send('compaction'))
 })
 
+test('cache keys follow live sessions, not shared grants, auxiliary requests or account changes', () => {
+  const h = host(), p = h.open('local-path'), child = h.open('B', 'local-path')
+  p.step(1, message(owner))
+  const first = p.send()
+  assert.match(first.cacheKey, /^[a-f0-9-]{36}$/)
+  p.step(2)
+  assert.equal(p.send().cacheKey, first.cacheKey)
+  p.event('turn/end')
+  p.step(1, message(owner))
+  assert.equal(p.send().cacheKey, first.cacheKey)
+  for (const purpose of ['session-title', 'timeline-report', 'auto-review']) assert.equal(p.send(purpose).cacheKey, undefined)
+  child.step(1, message({ kind: 'agent-message', senderSessionId: p.id, form: 'relay' }))
+  assert.equal(child.send().grant, first.grant)
+  assert.notEqual(child.send().cacheKey, first.cacheKey)
+  h.allow.reset()
+  p.step(1, message(owner))
+  assert.notEqual(p.send().cacheKey, first.cacheKey)
+})
+
 test('child requests and settlement are limited to an authenticated parent tree', () => {
   const h = host(), p = h.open('A'), child = h.open('B', 'A'), stranger = h.open('C')
   const task = message({ kind: 'agent-message', senderSessionId: 'A', form: 'relay' })

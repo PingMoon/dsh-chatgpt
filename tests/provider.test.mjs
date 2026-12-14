@@ -133,6 +133,55 @@ test('Astra can reuse a long instruction prefix with implicit caching still enab
   assert.ok(!body.prompt_cache_options && !body.prompt_cache_retention && !body.prompt_cache_key && !body.store)
 })
 
+test('only related Astra streams carry the opaque key, including retries, without changing model input', async () => {
+  const model = 'gpt-6.3-astra', cacheKey = 'e08cea03-29e9-4077-86d2-dd580536bd82'
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }, catalog.models[0]] })
+  let calls = 0
+  const client = setup(() => ++calls === 1 ? unauthorized()
+    : completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  await client.adapter.listModels()
+  client.adapter.provider.allow = ({ purpose }) => purpose ? {} : { cacheKey }
+  const options = { model, system: 'Unchanged. '.repeat(500), reasoningEffort: 'high' }
+  await client.run(options)
+  await client.run({ ...options, purpose: 'auto-review' })
+  await client.run({ ...options, model: route.model })
+  const [models, first, retry, review, other] = client.requests
+  assert.equal(models.headers.has('session-id'), false)
+  assert.ok(!other.headers.has('session-id') && !other.body.prompt_cache_key)
+  assert.equal(other.body.input[0].content, options.system)
+  assert.equal(review.headers.has('session-id'), false)
+  for (const r of [first, retry]) {
+    assert.equal(r.headers.get('session-id'), cacheKey)
+    assert.deepEqual(r.body, { ...review.body, prompt_cache_key: cacheKey })
+  }
+})
+
+test('unsupported cache key retries once without optional hints, but ordinary 400s are never replayed', async () => {
+  const model = 'gpt-6.3-astra', cacheKey = '5d84efbb-b095-4e0b-a016-7a663ebb943d'
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
+  const error = param => Response.json({ error: { param, message: 'unsupported' } }, { status: 400 })
+  for (const param of ['prompt_cache_key', 'session-id', 'input']) {
+    const client = setup(({ body }) => body.prompt_cache_key ? error(param)
+      : completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+    await client.adapter.listModels()
+    client.adapter.provider.allow = () => ({ cacheKey })
+    const options = { model, system: 'Long context. '.repeat(500) }
+    if (param === 'input') {
+      await assert.rejects(client.run(options))
+      assert.equal(client.requests.length, 2)
+      continue
+    }
+    await client.run(options)
+    await client.run(options)
+    assert.equal(client.requests.length, 4)
+    for (const { headers, body } of client.requests.slice(2)) {
+      assert.ok(!headers.has('session-id') && !body.prompt_cache_key)
+      assert.equal(body.store, false)
+    }
+    assert.equal(client.requests[2].body.input[0].content, options.system)
+  }
+})
+
 test('a rejected cache marker falls back once before streaming, without dropping any messages', async () => {
   const model = 'gpt-6.3-astra', system = 'Long instruction. '.repeat(650)
   const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })

@@ -29,12 +29,14 @@ export function catalogOf({ models }) {
 export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
   let lifetime = new AbortController()
   let useBreakpoint = true
+  let useSessionKey = true
   let catalog, loading
 
   function reset() {
     lifetime.abort(new AuthError('ChatGPT 登录状态已改变，请检查登录后重新发起任务。'))
     lifetime = new AbortController()
     useBreakpoint = true
+    useSessionKey = true
     loading = catalog = undefined
   }
 
@@ -54,8 +56,11 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
             throw new Error('不允许的请求目标。')
           }
           const accept = target.endsWith('/responses') ? 'text/event-stream' : 'application/json'
+          const session = task.cacheKey && target.endsWith('/responses') &&
+            new Headers(init.headers).get('session-id') === task.cacheKey
           return fetcher(url, { ...init, redirect: 'error', headers: new Headers({
             ...headers, authorization: 'Bearer ' + token, 'content-type': 'application/json', accept,
+            ...(session && { 'session-id': task.cacheKey }),
           }) })
         },
       })
@@ -95,22 +100,32 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
       if (!catalog?.some(m => m.id === body.model)) throw new Error('请重新选择可用模型。')
       const combined = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal
       return authorized(combined, async (client, signal) => {
-        const [first, ...rest] = body.input
         const options = { signal, timeout: 300_000 }
-        // Keep the implicit history breakpoint. Also mark the reusable leading
-        // instructions, without changing retention or sending a session identifier.
-        if (useBreakpoint && body.model === 'gpt-6.3-astra' && first?.role === 'developer' &&
-            typeof first.content === 'string' && first.content.length >= 4096) {
+        if (body.model !== 'gpt-6.3-astra') return client.responses.create(body, options)
+        const [first, ...rest] = body.input
+        const cacheKey = useSessionKey && task?.cacheKey
+        const mark = useBreakpoint && first?.role === 'developer' &&
+          typeof first.content === 'string' && first.content.length >= 4096
+        if (!cacheKey && !mark) return client.responses.create(body, options)
+        // Match DSH's OpenAI session affinity without sending the local session ID.
+        const hinted = { ...body }
+        if (cacheKey) hinted.prompt_cache_key = cacheKey
+        if (mark) {
           const content = [{ type: 'input_text', text: first.content, prompt_cache_breakpoint: { mode: 'explicit' } }]
-          try {
-            return await client.responses.create({ ...body, input: [{ ...first, content }, ...rest] }, options)
-          } catch (error) {
-            signal.throwIfAborted()
-            if (error.status !== 400 || !/prompt_cache_breakpoint/.test(error.param + ' ' + error.message)) throw error
-            useBreakpoint = false
-          }
+          hinted.input = [{ ...first, content }, ...rest]
         }
-        return client.responses.create(body, options)
+        try {
+          return await client.responses.create(hinted, cacheKey
+            ? { ...options, headers: { 'session-id': cacheKey } } : options)
+        } catch (error) {
+          signal.throwIfAborted()
+          const field = error.param || error.message
+          if (error.status !== 400) throw error
+          if (cacheKey && /\b(prompt_cache_key|session-id)\b/.test(field)) useSessionKey = false
+          else if (mark && /\bprompt_cache_breakpoint\b/.test(field)) useBreakpoint = false
+          else throw error
+          return client.responses.create(body, options)
+        }
       }, task)
     },
   }

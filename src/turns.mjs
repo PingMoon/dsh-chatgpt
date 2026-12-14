@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 
 const wakeups = new Set(['schedule', 'goal', 'session-auto-resume', 'tool-jobs'])
@@ -148,7 +149,9 @@ export function createTurnGuard(ctx) {
       if (purpose === 'compaction' && s.compacting) return s.compacting
       if (s.signal && !s.signal.aborted && s.task) {
         if (!purpose && (s.signal === signal || ctx.get?.('agents')?.currentInitiator() === s.agent)) {
-          return { ...s.task, waiting: Boolean(s.children?.size) }
+          // Children may share the grant, but each live DSH session has its own prefix.
+          s.cacheKey ??= randomUUID()
+          return { ...s.task, waiting: Boolean(s.children?.size), cacheKey: s.cacheKey }
         }
         if (['auto-review', 'session-title', 'timeline-report'].includes(purpose)) return s.task
       }
