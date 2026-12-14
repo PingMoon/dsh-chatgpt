@@ -117,3 +117,58 @@ test('cancelled tool stream never finishes as a successful call', async () => {
   } })
   await assert.rejects(assemble(adapter, { ...options, signal: controller.signal }), { code: 'ABORTED' })
 })
+
+test('user images and read_image results preserve ordering, offload and DSH attachment access', async () => {
+  let body, reads = 0
+  const attachment = { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png',
+    width: 10, height: 10, bytes: 4, name: 'fixture.png' }
+  const image = { type: 'image', attachment }
+  const adapter = new ChatGPTAdapter({
+    allow() {},
+    imageAccess: () => ({ readonlyPath: '/work/fixture.png' }),
+    async readImage(ref, target) {
+      assert.equal(ref, attachment)
+      assert.equal(target.width, 10)
+      ++reads
+      return { ...ref, data: Buffer.from('test') }
+    },
+    async *stream(request) {
+      body = request
+      yield complete([{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }])
+    },
+  })
+  const messages = [{ role: 'user', content: [text('before'), image, text('after')] },
+    { role: 'tool', toolCallId: 'i', content: [image, text('end')] },
+    { role: 'user', content: [{ ...image, offloaded: true }] }]
+  await assemble(adapter, { ...options, messages })
+  assert.equal(reads, 1)
+  const [first, tool, omitted] = body.input
+  assert.deepEqual(first.content.map(b => b.type), ['input_text', 'input_text', 'input_image', 'input_text'])
+  assert.match(first.content[1].text, /fixture.png/)
+  assert.equal(first.content[2].image_url, 'data:image/png;base64,dGVzdA==')
+  assert.equal(tool.call_id, 'i')
+  assert.deepEqual(tool.output[1], first.content[2])
+  assert.equal(tool.output[2].text, 'end')
+  assert.match(JSON.stringify(omitted), /image omitted/)
+  assert.doesNotMatch(JSON.stringify(omitted), /base64/)
+})
+
+test('a completed silent child wait is distinct from a missing item or an empty answer', async () => {
+  const item = { type: 'message', role: 'assistant', phase: 'final_answer', status: 'completed',
+    content: [{ type: 'output_text', text: '' }] }
+  function run(waiting, output) {
+    const adapter = new ChatGPTAdapter({
+      allow: () => ({ waiting }),
+      async *stream() {
+        yield { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [] } }
+        yield complete(output)
+      },
+    })
+    return assemble(adapter, options)
+  }
+  await assert.rejects(run(false, [item]), { code: 'EMPTY_RESPONSE' })
+  await assert.rejects(run(true, []), { code: 'MALFORMED_RESPONSE' })
+  const waiting = await run(true, [item])
+  assert.equal(waiting.finish.kind, 'stop')
+  assert.equal(waiting.blocks()[0].text, '')
+})

@@ -1,4 +1,6 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import OpenAI from 'openai'
+import { AuthError } from './auth.mjs'
 
 const baseURL = 'https://api.openai.com/v1'
 
@@ -17,6 +19,7 @@ export function catalogOf({ models }) {
       const hasDefault = efforts.some(e => e.id === preferred)
       return {
         id: m.slug, name: m.display_name || m.slug,
+        inputModalities: m.input_modalities?.includes('image') ? ['text', 'image'] : ['text'],
         ...(Number.isSafeInteger(m.context_window) && m.context_window > 0 &&
           { context: { contextWindow: m.context_window } }),
         ...(efforts.length && { reasoning: { efforts, ...(hasDefault && { defaultEffort: preferred }) } }),
@@ -29,15 +32,15 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
   let catalog, loading
 
   function reset() {
-    lifetime.abort()
+    lifetime.abort(new AuthError('ChatGPT 登录状态已改变，请检查登录后重新发起任务。'))
     lifetime = new AbortController()
     loading = catalog = undefined
   }
 
-  async function authorized(signal, call) {
-    let rejected
+  async function authorized(signal, call, task = { grant: {} }) {
+    let rejected, retried = false
     for (;;) {
-      const token = await auth.token(signal, rejected)
+      const token = await auth.token(signal, rejected, task)
       signal.throwIfAborted()
       if (!token) throw new Error('需要 ChatGPT 登录。')
       const client = new OpenAI({
@@ -57,9 +60,15 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
       })
       try { return await call(client, signal) }
       catch (error) {
-        // A retry is allowed only before a stream opens, once per failed grant.
-        if (error.status !== 401 || rejected) throw error
-        rejected = token
+        signal.throwIfAborted()
+        // Only opening the request can be retried here. Never replay a live stream.
+        const code = error.cause?.cause?.code ?? error.cause?.code
+        if (!retried && error instanceof OpenAI.APIConnectionError &&
+            ['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE'].includes(code)) {
+          retried = true
+          await delay(450, undefined, { signal })
+        } else if (error.status === 401 && !rejected) rejected = token
+        else throw error
       }
     }
   }
@@ -85,11 +94,11 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
       catalog = undefined
       return models()
     },
-    stream(body, signal) {
+    stream(body, signal, task) {
       if (!catalog?.some(m => m.id === body.model)) throw new Error('请重新选择可用模型。')
       const combined = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal
       return authorized(combined, (client, signal) =>
-        client.responses.create(body, { signal, timeout: 300_000 }))
+        client.responses.create(body, { signal, timeout: 300_000 }), task)
     },
   }
 }

@@ -21,11 +21,18 @@ const change = button('switch', '换账号', 'ghost', {
   body: '先退出本机，确认本次登录已撤销后再打开浏览器。取消新登录不会恢复旧登录。换号后建议新建会话，避免把历史内容发送给新账号。',
   label: '继续换号',
 })
-const hint = '使用此模型会把会话上下文和工具结果发往 OpenAI，消耗所选账号的套餐或点数。卸载前请先退出。'
+const enable = button('enableBackground', '允许后台任务', undefined, {
+  title: '允许本机 DSH 在后台使用 ChatGPT？',
+  body: '本配置中的定时任务、目标续作、作业唤醒和中断恢复可以在你离开后发送上下文和工具结果，消耗本次登录的套餐或点数。仅在个人专用、任务来源可信的配置上开启。',
+  label: '确认允许',
+})
+const disable = button('disableBackground', '关闭后台任务')
+const hint = '会将所需的对话、图片、文件引用和工具结果发给 OpenAI。审核、标题、摘要和子任务也会消耗 ChatGPT 套餐或点数。'
 const consent = '在浏览器授权使用 ChatGPT 套餐。令牌加密保存在此 Mac，不会自动使用付费 API。'
 const stages = {
   browser: '等待浏览器确认', loading: '已登录，正在加载模型', cancel: '正在取消登录',
   logout: '正在退出并撤销本次登录', refresh: '正在刷新模型', restore: '正在恢复默认模型',
+  enableBackground: '正在允许后台任务', disableBackground: '正在关闭后台任务',
   usage: '正在打开用量设置', security: '正在打开安全设置', dismiss: '正在保存',
 }
 
@@ -51,6 +58,9 @@ function present({ account, operation }) {
       detail: !count ? '暂未获取到可用模型，请刷新列表。'
         : '在新会话的模型菜单中选择 ChatGPT 下的模型。DSH 会记住你的选择。',
     })
+    view.notes.push(account.background
+      ? { text: '已允许本次登录在后台使用套餐。关闭后不再接受新的后台请求。', button: disable }
+      : { text: '独立后台任务已关闭。当前对话的审核、压缩和子任务可用。', button: enable })
     if (account.showWelcome) view.notes.push({
       text: '已启用 ChatGPT 套餐。你可以在 ChatGPT 设置中管理用量。', button: button('dismiss', '知道了'),
     })
@@ -156,7 +166,8 @@ export function registerPanel(ctx, actions) {
   ctx.effect(() => {
     const unregister = ctx.connectorAccounts.register({
       key: 'liu-chatgpt', packageName: 'dsh-chatgpt', source, present,
-      operations: ['login', 'other', 'switch', 'refresh', 'logout', 'usage', 'security', 'dismiss', 'restore'].map(kind => ({ kind })),
+      operations: ['login', 'other', 'switch', 'refresh', 'logout', 'usage', 'security', 'dismiss', 'restore',
+        'enableBackground', 'disableBackground'].map(kind => ({ kind })),
       copy: { title: 'ChatGPT', hint, activation: { title: '使用 ChatGPT 套餐', body: consent, connect: login.label } },
     })
     return () => { closed = true; unregister() }

@@ -51,7 +51,7 @@ test('SIWC catalog filters invisible and non-text models, shares discovery and d
   const [list, selected] = await Promise.all([adapter.listModels(), adapter.resolveModel(route.provider, route.model)])
   assert.deepEqual(list.map(m => m.id), [route.model])
   assert.equal(selected.provider, route.provider)
-  assert.deepEqual(selected.inputModalities, ['text'])
+  assert.deepEqual(selected.inputModalities, ['text', 'image'])
   assert.equal(selected.context.contextWindow, 12000)
   assert.deepEqual(selected.reasoning.efforts.map(e => e.id), ['low', 'high'])
   assert.equal(selected.reasoning.defaultEffort, 'high')
@@ -116,4 +116,22 @@ test('a DSH cancellation reaches the pending SDK request without retry', { timeo
   await assert.rejects(run({ signal: controller.signal }), { code: 'ABORTED' })
   assert.equal(requests.length, 2)
   assert.equal(requests[1].signal.aborted, true)
+})
+
+test('a reset before HTTP headers is retried once, an interrupted stream is never replayed', async () => {
+  let count = 0
+  const socket = () => new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'UND_ERR_SOCKET' }) })
+  const client = setup(() => {
+    if (!count++) throw socket()
+    return completed({ type: 'message', content: [{ type: 'output_text', text: 'recovered' }] })
+  })
+  await client.adapter.listModels()
+  assert.equal((await client.run()).blocks()[0].text, 'recovered')
+  assert.equal(count, 2)
+  const interrupted = setup(() => new Response(new ReadableStream({
+    start(controller) { controller.error(socket()) },
+  }), { headers: { 'content-type': 'text/event-stream' } }))
+  await interrupted.adapter.listModels()
+  await assert.rejects(interrupted.run())
+  assert.equal(interrupted.requests.length, 2)
 })

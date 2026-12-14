@@ -1,0 +1,143 @@
+import { LlmError } from '@deepseek-ai/dsh-llm'
+
+// Notices can join a prompt or a running step. None is an instruction to start a turn.
+const notices = new Set(['user-approval', 'working-directory', 'plan-mode', 'repeat-tool-reminder',
+  'timeline-priority', 'tool-jobs', 'cua-held-inputs', 'cua-inputs-released', 'cua-activity', 'model-selection'])
+const wakeups = new Set(['schedule', 'goal', 'session-auto-resume', 'tool-jobs'])
+const owner = source => source?.kind === 'user' && source.principal === undefined
+
+export function createTurnGuard(ctx) {
+  let sessions = new WeakMap()
+  const lookup = id => id && ctx.sessions.get(id)
+  const state = session => {
+    if (!sessions.has(session)) sessions.set(session, { pending: new WeakMap() })
+    return sessions.get(session)
+  }
+
+  // DSH releases a finished child before delivering its result to the parent.
+  ctx.on('subagent/start', ({ parentSessionId, id }) => {
+    const parent = sessions.get(lookup(parentSessionId))
+    if (parent?.signal && id) (parent.children ??= new Set()).add(id)
+  })
+
+  ctx.on('session/event', (session, { type, data }) => {
+    const s = state(session)
+    if (type === 'turn/end') s.signal = undefined
+    if (s.signal && (type === 'tool/call' || type === 'tool/ptc-dispatch-start') && data.name === 'ask_user_question') {
+      (s.questions ??= new Set()).add(data.subCallId ?? data.callId)
+    }
+    // /plan and /goal enqueue a plain user message before command/done. The claimed
+    // message is the same object, even when the command finishes before pre-step.
+    if (type === 'command/run' && owner(data.source) && data.commandId &&
+        ['plan', 'goal', 'compact'].includes(data.name)) s.command = data
+    // Timeline owner edits also enqueue plain user messages. Match the immediately
+    // preceding receipt and its continuation id (or tree id for removals) once.
+    const edit = s.timeline
+    s.timeline = undefined
+    if (data?.sessionId === session.id) {
+      if (type === 'plugin:timeline/import' && data.callId && data.continuation?.id)
+        s.timeline = { callId: data.callId, pendingId: data.continuation.id }
+      if (type === 'plugin:timeline/import-ready' && edit?.pendingId && data.callId === edit.callId)
+        s.timeline = { messageId: edit.pendingId }
+      if (type === 'plugin:timeline/remove' && data.treeId) s.timeline = { treeId: data.treeId }
+    }
+    if (type === 'agent/inbox/spliced') {
+      for (const m of data.inserted) {
+        const source = m.source
+        if (owner(source) && !source.rpcId && ['plan', 'goal'].includes(s.command?.name)) s.pending.set(m, 'command')
+        if (edit && data.target === 'next-turn' && data.inserted.length === 1 && owner(source) && !source.rpcId &&
+            ((edit.messageId && m.id === edit.messageId) ||
+             (edit.treeId && m.content?.length === 1 && m.content[0].text?.includes('(' + edit.treeId + ')'))))
+          s.pending.set(m, 'command')
+        // DSH injects schedule edits without waking the agent, but uses the same kind for reminders.
+        if (data.target === 'next-step' && source?.kind === 'schedule') s.pending.set(m, 'notice')
+        if (data.target === 'next-turn' && wakeups.has(source?.kind)) s.pending.set(m, 'background')
+        // Record the sender's grant at delivery. It can go idle before the recipient starts.
+        if (source?.kind === 'agent-message' || source?.kind === 'team-message') {
+          const id = source.senderSessionId ?? source.senderId
+          const from = sessions.get(lookup(id))
+          const parent = session.header.origin === 'subagent' && id === session.header.parentSession
+          if (from?.signal && !from.signal.aborted && (s.task === from.task || (parent && !s.task))) s.pending.set(m, from.task)
+        }
+      }
+    }
+    if (type === 'command/done' && s.command?.commandId === data.commandId) s.command = undefined
+    if (type === 'compaction/start') {
+      const manual = s.command?.name === 'compact' && s.command.commandId === data.sourceCommandId
+      s.compacting = manual ? (s.task ?? { grant: {} }) : s.signal && s.task
+    }
+    if (type === 'compaction/end') s.compacting = undefined
+  })
+
+  // Inspect the claimed inbox, before hooks append user-role snapshots to the history.
+  ctx.on('agent/pre-step', ({ agent: { session }, step, messages, signal }, next) => {
+    const s = state(session)
+    const child = session.header.origin === 'subagent'
+    if (step !== 1 && (!s.task || s.signal !== signal)) {
+      s.signal = undefined
+      return next()
+    }
+    let task = step === 1 ? undefined : s.task
+    for (const msg of messages) {
+      const source = msg.source
+      if (!source || source.principal !== undefined) { task = undefined; break }
+      const { kind } = source
+      const pending = s.pending.get(msg)
+      s.pending.delete(msg)
+      if (step === 1 && !child && pending === 'background') {
+        task = { grant: s.task?.grant ?? {}, background: true }
+        continue
+      }
+      if (notices.has(kind) || pending === 'notice') continue
+      if (kind === 'user-question-reply' && source.outcome === 'answered' && source.callId &&
+          s.questions?.delete(source.callId) && s.task) {
+        task ??= s.task
+        continue
+      }
+      if ((['user', 'retry'].includes(kind) && source.rpcId) || pending === 'command') {
+        if (step === 1 && !child) task ??= s.task?.background ? { grant: s.task.grant } : s.task ?? { grant: {} }
+        if (step === 1 && child) task ??= s.task ?? sessions.get(lookup(session.header.parentSession))?.task
+        continue
+      }
+      if (kind === 'subagent-settled' && s.task && s.children?.delete(source.senderSessionId)) {
+        task ??= s.task
+        continue
+      }
+      if (kind === 'agent-message' || kind === 'team-message') {
+        if (pending?.grant && (!s.task || pending === s.task) && (!task || task === pending)) {
+          task = pending
+          continue
+        }
+        const sender = lookup(kind === 'team-message' ? source.senderId : source.senderSessionId)
+        const from = sessions.get(sender)
+        const parent = child && sender && sender.id === session.header.parentSession
+        if (from?.task && from.signal && (parent || s.task === from.task)) {
+          task ??= from.task
+          if (parent) (from.children ??= new Set()).add(session.id)
+          if (task === from.task) continue
+        }
+      }
+      task = undefined
+      break
+    }
+    if (!task) s.children = s.questions = undefined
+    s.task = task
+    s.signal = task && signal
+    return next()
+  }, { prepend: true })
+
+  function allow({ purpose, sessionId, signal }) {
+    const session = lookup(sessionId)
+    const s = sessions.get(session)
+    if (signal && session?.header && s && (session.header.origin !== 'side' || session.header.parentSession)) {
+      if (purpose === 'compaction' && s.compacting) return s.compacting
+      if (s.signal && !s.signal.aborted && s.task) {
+        if (!purpose && s.signal === signal) return { ...s.task, waiting: Boolean(s.children?.size) }
+        if (['auto-review', 'session-title', 'timeline-report'].includes(purpose)) return s.task
+      }
+    }
+    throw new LlmError('未能确认请求来自本人的 DSH 主会话或关联任务。请在本机重新发起任务。', 'UNSUPPORTED_OPTION')
+  }
+  allow.reset = () => { sessions = new WeakMap() }
+  return allow
+}

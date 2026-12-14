@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { generateKeyPair, exportJWK, SignJWT } from 'jose'
 import { createAuth } from '../src/auth.mjs'
+import { createProvider } from '../src/provider.mjs'
+import { ChatGPTAdapter } from '../src/adapter.mjs'
+import { mount } from '../src/index.mjs'
 
 const issuer = 'https://auth.openai.com'
 const clientId = 'oaiapp_local_fixture'
@@ -275,4 +278,105 @@ test('logout racing a refresh revokes the newest grant and never returns a repla
   assert.equal(await logout, true)
   assert.equal(calls.at(-1).token, 'refresh-2')
   assert.equal((await store.read()).accessToken, undefined)
+})
+
+test('a running task accepts ordinary rotation, never another login across processes or a late 401', async () => {
+  const { auth, restart, options } = fixture()
+  await auth.login()
+  const task = { grant: {} }
+  const first = await auth.token(undefined, undefined, task)
+  const client = restart()
+  const next = await client.token(undefined, first)
+  assert.equal(await auth.token(undefined, first, task), next)
+  await client.logout()
+  options.sub = 'different-user'
+  options.clientId = 'different-client'
+  await client.login(undefined, { newAccount: true })
+  await assert.rejects(auth.token(undefined, undefined, task), /登录|账号/)
+  await assert.rejects(auth.token(undefined, next, task), /登录|账号/)
+  assert.ok(await auth.token())
+})
+
+test('terminal refresh reports AUTH even when resetting the provider aborts its own waiters', async () => {
+  const { auth, options } = fixture()
+  await auth.login()
+  const provider = createProvider({ auth, async fetcher(url) {
+    return String(url).endsWith('/models')
+      ? Response.json({ models: [{ slug: 'test', visibility: 'list' }] })
+      : Response.json({ error: { message: 'private' } }, { status: 401 })
+  } })
+  const adapter = new ChatGPTAdapter({ ...provider, allow: () => ({ grant: {} }) })
+  const { signal } = new AbortController()
+  await adapter.listModels()
+  options.error = 'invalid_grant'
+  options.onInvalidated = () => provider.reset()
+  await assert.rejects(Array.fromAsync(adapter.stream({ model: 'test', signal, messages: [] })),
+    e => e.code === 'AUTH' && e.message.includes('登录') && !e.message.includes('private'))
+  assert.equal(signal.aborted, false)
+  assert.equal((await auth.status()).state, 'needs-sign-in')
+})
+
+test('unattended work requires encrypted per-login opt-in, survives rotation and stops on revocation', async () => {
+  const { auth, restart } = fixture()
+  await auth.login()
+  const bg = { grant: {}, background: true }
+  await assert.rejects(auth.token(undefined, undefined, bg), /后台/)
+  await auth.setBackground(true)
+  const current = await auth.token(undefined, undefined, bg)
+  await auth.token(undefined, current, bg)
+  assert.equal((await restart().status()).background, true)
+  await auth.setBackground(false)
+  await assert.rejects(auth.token(undefined, undefined, bg), /后台/)
+  await auth.setBackground(true)
+  await auth.logout()
+  await auth.login()
+  await assert.rejects(auth.token(undefined, undefined, { grant: {}, background: true }), /后台/)
+})
+
+test('logout between a tool call and its result cannot forward the old turn to the next login', async t => {
+  const { options } = fixture()
+  const session = { id: 'test', header: {} }
+  const signal = new AbortController().signal
+  const events = {}, requests = []
+  let record, key = null, adapter
+  const actions = mount({
+    profileContext: { dir: 'mock' },
+    credentials: {
+      readRecord: async () => record,
+      async modifyRecord(_id, edit) { record = (await edit(record)) ?? record },
+    },
+    sessions: new Map([[session.id, session]]),
+    on(type, listener) { (events[type] ??= []).push(listener) },
+    effect(fn) { t.after(fn()) },
+    connectorAccounts: { register: () => () => {} },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'liu-chatgpt' }) },
+    llm: { registerAdapter(_ids, value) { adapter = value; return { replace() {} } } },
+  }, {
+    keychain: async () => ({ getPassword: async () => key, setPassword: async value => { key = value } }),
+    openBrowser: options.openBrowser,
+    async fetcher(url, init) {
+      if (String(url).startsWith(issuer)) return options.fetcher(url, init)
+      if (String(url).endsWith('/models')) return Response.json({ models: [{ slug: 'demo', visibility: 'list' }] })
+      requests.push(JSON.parse(init.body))
+      const output = [{ type: 'function_call', name: 'read', namespace: 'dsh', call_id: 'call', arguments: '{}' }]
+      return new Response('data: ' + JSON.stringify({ type: 'response.completed', response: { output } }) + '\n\n',
+        { headers: { 'content-type': 'text/event-stream' } })
+    },
+  })
+  const start = (step, messages) => events['agent/pre-step'][0]({ agent: { session }, signal, step, messages }, () => {})
+  const send = messages => Array.fromAsync(adapter.stream({ sessionId: session.id, signal, model: 'demo',
+    messages, tools: [{ name: 'read', parameters: { type: 'object' } }] }))
+  const messages = [{ role: 'user', source: { kind: 'user', rpcId: 'a' }, content: [{ type: 'text', text: 'A-only' }] }]
+  assert.equal((await actions.login(false, () => {})).state, 'connected')
+  start(1, messages)
+  assert.equal((await send(messages)).at(-1).reason.kind, 'tool-calls')
+  assert.equal((await actions.logout()).revoked, true)
+  options.clientId = 'another-client'
+  options.sub = 'another-user'
+  assert.equal((await actions.login(true, () => {})).state, 'connected')
+  start(2, [])
+  await assert.rejects(send([...messages,
+    { role: 'tool', toolCallId: 'call', content: [{ type: 'text', text: 'A-only result' }] },
+  ]), { code: 'UNSUPPORTED_OPTION' })
+  assert.equal(requests.length, 1)
 })

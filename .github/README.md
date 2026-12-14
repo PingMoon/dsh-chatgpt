@@ -1,8 +1,8 @@
 # PingMoon Connect
 
-在 **DeepSeek Harness** 的主会话里使用自己的 **ChatGPT 套餐**。通过浏览器授权后，就能在原有模型菜单选择账号可用的模型。会话、文件工具和操作审批仍由 DSH 管理。
+在 **DeepSeek Harness** 中使用自己的 **ChatGPT 套餐**。通过浏览器授权后，就能在原有模型菜单选择账号可用的模型。会话、文件工具和操作审批仍由 DSH 管理。
 
-**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.2.2/dsh-chatgpt-0.2.2-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
+**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.3.1/dsh-chatgpt-0.3.1-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
 
 ![设置 → 模型中的 ChatGPT 账号卡片，使用模拟账号演示](../docs/account.png)
 
@@ -19,15 +19,25 @@
 
 安装包没有 Apple 签名或公证。若系统拦截脚本，可先[检查脚本内容](../安装或更新.command)并核对版本页的 SHA-256。也可自行从源码打包。请勿关闭系统安全保护。
 
-## 使用边界
+## 能做什么
 
-- 支持流式文本、推理档位、本地工具和多轮工具结果。当前只支持本人在本机发起的主会话，暂不支持图片、附件、定时任务或子 Agent。
-- 使用时会向 OpenAI 发送会话上下文、工具定义和结果，可能包含文件内容。请求消耗所选账号的套餐或点数。可通过「管理用量」打开 [ChatGPT 用量设置](https://chatgpt.com/settings/usage)。
+- 在 DSH 中对话、选择推理档位、调用工具。支持普通工具模式和 PTC 代码模式。支持图片的模型可以看对话附件和工具返回的图片，其他文件通过 DSH 提供的文件引用交给工具读取。
+- 本人发起的任务可以使用自动审核、标题生成、上下文压缩、时间线报告、子 Agent 和团队协作。更新后可以继续使用原有的审批设置。子 Agent 可选的模型由 DSH 的子智能体设置决定，可能少于账号卡片中的模型。
+- 工具由 DSH 提供。实际可用范围取决于当前模式、插件、账号和系统授权。遇到需要确认的操作，请在 DSH 里核对内容后决定是否批准。
+
+**独立后台任务默认关闭。** 在 **设置 → 模型 → ChatGPT** 点击「允许后台任务」并确认后，本次登录可用于本机 DSH 的定时任务、目标续作、后台作业唤醒和中断恢复。只在本人专用且任务来源可信的配置中开启。关闭后停止接受新的后台请求，已启动的作业需在 DSH 中另行停止。退出或换号后需要重新允许。
+
+## 用量与隐私
+
+- 自动审核、生成摘要和子 Agent 都可能产生额外模型请求。关闭独立后台任务不会关闭当前对话所需的这些调用。
+- 使用时会向 OpenAI 发送会话上下文、图片、工具定义和结果，可能包含文件内容。请求消耗所选账号的套餐或点数。可通过「管理用量」打开 [ChatGPT 用量设置](https://chatgpt.com/settings/usage)。
 - 凭据加密存储在本机，密钥由 macOS 钥匙串保存。插件与宿主共享进程，请仅安装信任的插件。详见[数据说明](../PRIVACY.md)。
 
 ## 管理账号
 
 **还在等浏览器？** 回到卡片点击「取消登录」，再重新开始。已在浏览器同意的授权可以在 ChatGPT 安全设置中检查。
+
+**旧会话还显示上次的报错？** 更新后完全退出并重新打开 DSH。历史错误会保留，请发送一条新消息验证。切换账号时请另开会话。
 
 **列表为空？** 确认已允许使用套餐，再点「刷新模型」。遇到授权失效请重新登录。
 
@@ -49,9 +59,9 @@ npm pack --ignore-scripts --pack-destination dist
 自行构建时，在已初始化的 Mac 上退出 DSH，然后在仓库根目录运行下方命令。请保留本地 tgz，DSH 会记录这个路径。发布版的双击安装器只接受匹配其内置校验值的包。
 
 ```sh
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.2.2.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.3.1.tgz"
 ```
 
-插件通过 `ctx.llm.registerAdapter` 注册提供商，在 `settings.models.footer` 复用 DSH 账号组件。登录、令牌续期和本机加密见 [auth.mjs](../src/auth.mjs) 与 [store.mjs](../src/store.mjs)。模型请求和工具转换见 [provider.mjs](../src/provider.mjs) 与 [adapter.mjs](../src/adapter.mjs)。
+插件通过 `ctx.llm.registerAdapter` 注册提供商，在 `settings.models.footer` 复用 DSH 账号组件。登录、令牌续期和本机加密见 [auth.mjs](../src/auth.mjs) 与 [store.mjs](../src/store.mjs)。请求来源校验见 [turns.mjs](../src/turns.mjs)，模型请求和工具转换见 [provider.mjs](../src/provider.mjs) 与 [adapter.mjs](../src/adapter.mjs)。
 
 独立社区项目，与 OpenAI、DeepSeek 无官方隶属关系。源码使用 [MIT 许可证](../LICENSE)。使用服务时请遵守 [Sign in with ChatGPT 条款](https://openai.com/policies/sign-in-with-chatgpt-terms/)。安全问题请[私密报告](https://github.com/PingMoon/dsh-chatgpt/security/advisories/new)。

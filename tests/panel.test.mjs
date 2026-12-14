@@ -117,3 +117,21 @@ test('history, background input and other callers cannot authorize a turn', () =
     assert.throws(() => child.verify(history), /主会话/)
   }
 })
+
+test('background authority is explicit, visible, and reversible from model settings', async () => {
+  const account = { state: 'connected', count: 1 }
+  const card = await panel({
+    status: async () => account,
+    enableBackground: async () => ({ ...account, background: true }),
+    disableBackground: async () => account,
+  })
+  const note = () => card.ui().notes.find(n => n.button?.command.operation.endsWith('Background'))
+  assert.match(note().button.confirm.body, /套餐/)
+  assert.throws(() => card.start('disableBackground'))
+  card.start('enableBackground')
+  await setImmediate()
+  assert.equal(note().button.command.operation, 'disableBackground')
+  card.start('disableBackground')
+  await setImmediate()
+  assert.equal(note().button.command.operation, 'enableBackground')
+})

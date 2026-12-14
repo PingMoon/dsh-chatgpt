@@ -30,6 +30,7 @@ async function guarded(fn, signal) {
     signal?.throwIfAborted()
     return await fn()
   } catch (error) {
+    if (signal?.reason instanceof AuthError) throw signal.reason
     if (signal?.aborted) throw cancelled()
     if (error instanceof AuthError) throw error
     throw new AuthError('ChatGPT 授权操作失败，请检查网络和本机凭据存储后重试。')
@@ -160,6 +161,8 @@ export function createAuth({ store, openBrowser, fetcher = globalThis.fetch, onI
     }
     return {
       hostId: record.hostId, clientId: record.clientId, sub, email,
+      loginId: nonce ? randomUUID() : record.loginId,
+      ...(!nonce && record.background === true && { background: true }),
       showWelcome: record.showWelcome ?? !record.sub,
       idToken: data.id_token ?? record.idToken, accessToken: data.access_token,
       refreshToken: data.refresh_token ?? (nonce ? undefined : record.refreshToken),
@@ -223,19 +226,27 @@ export function createAuth({ store, openBrowser, fetcher = globalThis.fetch, onI
     return record
   }
 
-  function token(signal, rejectedToken) {
+  function token(signal, rejectedToken, { grant = {}, background } = {}) {
+    // Persist only a login identifier in the encrypted record. A task holds no tokens.
+    function checked(record) {
+      const r = usable(record)
+      if (background && r.background !== true) {
+        throw new AuthError('本次登录未授权后台任务。可在「设置 → 模型 → ChatGPT」中开启。')
+      }
+      const identity = JSON.stringify([r.hostId, r.clientId, r.sub, r.loginId])
+      grant.identity ??= identity
+      if (identity !== grant.identity) throw new AuthError('ChatGPT 登录已变化。请在新会话中重新发起任务。')
+      return r
+    }
     return guarded(async () => {
       const valid = r => r.expiresAt > Date.now() + 60_000 && r.accessToken !== rejectedToken
-      const current = usable(await store.read())
+      const current = checked(await store.read())
       if (valid(current)) return current.accessToken
       signal?.throwIfAborted()
       // Refresh tokens rotate. Persist the replacement even if one waiter cancels.
       refresh ??= lock(async () => {
-        const latest = usable(await store.read())
-        if (current.clientId !== latest.clientId || current.sub !== latest.sub) {
-          throw new AuthError('ChatGPT 账号已切换，请重试。')
-        }
-        if (valid(latest)) return latest.accessToken
+        const latest = checked(await store.read())
+        if (valid(latest)) return latest
         let next
         try {
           if (!latest.refreshToken) throw new InvalidGrant('请重新登录 ChatGPT。')
@@ -248,12 +259,12 @@ export function createAuth({ store, openBrowser, fetcher = globalThis.fetch, onI
         }
         await store.write(next)
         if (!hasPlan(next)) throw new InvalidGrant('请在 ChatGPT 登录时允许使用套餐额度。')
-        return usable(next).accessToken
+        return usable(next)
       }).catch(async error => {
         if (error instanceof InvalidGrant) await notifyInvalidated()
         throw error
       }).finally(() => { refresh = undefined })
-      return waitFor(refresh, signal)
+      return checked(await waitFor(refresh, signal)).accessToken
     }, signal)
   }
 
@@ -296,6 +307,13 @@ export function createAuth({ store, openBrowser, fetcher = globalThis.fetch, onI
     return signingOut
   }
 
+  function setBackground(enabled) {
+    return guarded(() => lock(async () => {
+      const record = usable(await store.read())
+      await store.write({ ...record, background: enabled })
+    }))
+  }
+
   function dismissWelcome() {
     return guarded(() => lock(async () => {
       const record = await store.read()
@@ -314,9 +332,10 @@ export function createAuth({ store, openBrowser, fetcher = globalThis.fetch, onI
       const { email, expiresAt } = record
       const state = !hasPlan(record) ? 'plan-usage-off'
         : expiresAt <= Date.now() && !record.refreshToken ? 'needs-sign-in' : 'connected'
-      return { state, email, expiresAt, showWelcome: state === 'connected' && record.showWelcome === true }
+      return { state, email, expiresAt, ...(record.background === true && { background: true }),
+        showWelcome: state === 'connected' && record.showWelcome === true }
     })
   }
 
-  return { login, logout, token, status, dismissWelcome }
+  return { login, logout, token, status, dismissWelcome, setBackground }
 }

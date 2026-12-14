@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { attributionHeaders, LlmError } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
 import { ChatGPTAdapter } from './adapter.mjs'
 import { createAuth, AuthError } from './auth.mjs'
 import { registerPanel } from './panel.mjs'
 import { createProvider } from './provider.mjs'
 import { createTransport } from './transport.mjs'
 import { createStore } from './store.mjs'
+import { createTurnGuard } from './turns.mjs'
 
 export const name = 'liu-chatgpt'
 export const inject = ['llm', 'sessions', 'profileContext', 'credentials', 'connectorAccounts', 'agentDefaultModel']
@@ -19,29 +20,7 @@ async function openBrowser(url) {
   await promisify(execFile)('/usr/bin/open', [url], { timeout: 15_000 })
 }
 
-export function createTurnGuard(ctx) {
-  // DSH passes the claimed inbox here, before adding user-role reminders like ptc-mode.
-  // A turn keeps one signal across tool steps and replaces it before the next turn.
-  const active = new WeakMap()
-  ctx.on('agent/pre-step', ({ agent, step, messages, signal }, next) => {
-    const session = agent.session
-    const ownerOnly = messages.every(({ source }) =>
-      ['user', 'retry'].includes(source?.kind) && source.rpcId && source.principal === undefined)
-    if (!ownerOnly || step === 1) active.delete(session)
-    if (step === 1 && ownerOnly && messages.length && signal) active.set(session, signal)
-    return next()
-  })
-  ctx.on('session/event', (session, event) => {
-    if (event.type === 'turn/end') active.delete(session)
-  })
-  return ({ purpose, sessionId, signal }) => {
-    const session = sessionId && ctx.sessions.get(sessionId)
-    if (purpose || !session?.header || ['subagent', 'side'].includes(session.header.origin)
-        || !signal || active.get(session) !== signal) {
-      throw new LlmError('ChatGPT 仅用于本人在 DSH 主会话中发起的请求。', 'UNSUPPORTED_OPTION')
-    }
-  }
-}
+export { createTurnGuard }
 
 export function apply(ctx) { mount(ctx) }
 
@@ -50,21 +29,27 @@ export function mount(ctx, io = {}) {
   const transport = io.fetcher ? io : createTransport()
   const defaults = ctx.agentDefaultModel
   let stopped = false, login, update
+  const allow = createTurnGuard(ctx)
   const auth = createAuth({
     store, openBrowser: io.openBrowser ?? openBrowser, fetcher: transport.fetcher,
     onInvalidated() {
-      provider.reset()
+      reset()
       if (!stopped) { changed(); update?.() }
     },
   })
   const provider = createProvider({ auth, headers: attributionHeaders(), fetcher: transport.fetcher })
+  function reset() { allow.reset(); provider.reset() }
   const adapter = new ChatGPTAdapter({
-    ...provider,
+    ...provider, allow,
+    readImage: (ref, target, signal) => ctx.get('attachments')?.readImageRequest(ref, target, signal),
+    imageAccess(ref) {
+      const attachments = ctx.get('attachments')
+      if (attachments) return resolveImageAttachmentAccess(attachments, path => ctx.get('fs')?.processPathFromHostPath(path), ref)
+    },
     async models() {
       try { return await provider.models() }
       catch { return [] }
     },
-    allow: createTurnGuard(ctx),
   })
   const registration = ctx.llm.registerAdapter([name], adapter)
   const changed = () => { if (!stopped) registration.replace([name]) }
@@ -99,8 +84,10 @@ export function mount(ctx, io = {}) {
 
   const actions = {
     status, refresh,
+    async enableBackground() { await auth.setBackground(true); return status() },
+    async disableBackground() { await auth.setBackground(false); return status() },
     async login(newAccount, stage) {
-      provider.reset()
+      reset()
       login = new AbortController()
       try {
         await auth.login(login.signal, { newAccount })
@@ -119,7 +106,7 @@ export function mount(ctx, io = {}) {
       return status()
     },
     async logout() {
-      provider.reset()
+      reset()
       const revoked = await auth.logout()
       return { ...await status(), revoked }
     },
@@ -146,7 +133,7 @@ export function mount(ctx, io = {}) {
   ctx.effect(() => () => {
     stopped = true
     login?.abort()
-    provider.reset()
+    reset()
     store.dispose()
     return transport.close?.()
   })

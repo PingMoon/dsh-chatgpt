@@ -1,10 +1,10 @@
 {
   "name": "dsh-chatgpt",
-  "version": "0.2.2",
+  "version": "0.3.1",
   "private": true,
   "license": "MIT",
   "repository": "github:PingMoon/dsh-chatgpt",
-  "description": "PingMoon Connect · 在 DSH 主会话中使用 ChatGPT 账号授权的模型",
+  "description": "PingMoon Connect · 通过 ChatGPT 登录，为 DSH 会话、工具审核和子 Agent 提供模型",
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {

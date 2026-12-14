@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto'
-import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { AuthError } from './auth.mjs'
+import {
+  LlmAdapter, LlmError, offloadedImageText, projectOffloadedImages, requestImageHandleText, resolveRetryPolicy,
+} from '@deepseek-ai/dsh-llm'
+import { requestImageBudgetFailure, uniqueRequestImageRefs } from '@deepseek-ai/dsh-llm/message'
 
 const PROVIDER = 'liu-chatgpt'
 const NAMESPACE = 'dsh'
@@ -9,11 +13,42 @@ function wireName(name) {
   return 'tool_' + createHash('sha256').update(name).digest('hex').slice(0, 24)
 }
 
-function history({ messages, system, model }) {
+// Keep DSH's read-only handles and durable offload decisions. Never open arbitrary file paths.
+async function imagesFor(adapter, options) {
+  const versions = new Map()
+  for (const ref of uniqueRequestImageRefs(options.messages)) {
+    options.signal?.throwIfAborted()
+    const target = adapter.imageRequestTarget(PROVIDER, options.model, ref)
+    const version = await adapter.provider.readImage(ref, target, options.signal)
+    if (!version) throw new LlmError('当前 DSH 未提供可读取的图片附件。', 'UNSUPPORTED_CONTENT')
+    versions.set(ref.attachmentId, version)
+  }
+  const failure = requestImageBudgetFailure(options.messages, versions, {
+    representation: 'base64', maxBytes: 20 * 1024 * 1024, maxImages: 50,
+  }, '图片已超过单次请求容量。')
+  if (failure) throw LlmError.fromFailure(failure)
+  return versions
+}
+
+function history({ messages, system, model }, images, access) {
   const input = system ? [{ role: 'developer', content: system }] : []
   for (const { role, content, source, toolCallId, isError } of messages) {
-    if (content.some(b => b.type === 'image' || b.type === 'file')) {
-      throw new LlmError('ChatGPT 插件当前仅支持文本和本地工具。', 'UNSUPPORTED_CONTENT')
+    if (content.some(b => b.type === 'file')) {
+      throw new LlmError('DSH 未能将附件转换为文件引用。请重新添加文件。', 'UNSUPPORTED_CONTENT')
+    }
+    if (content.some(b => b.type === 'image')) {
+      if (role !== 'user' && role !== 'tool') throw new LlmError('仅支持用户或工具提供图片。', 'UNSUPPORTED_CONTENT')
+      const parts = []
+      if (isError) parts.push({ type: 'input_text', text: 'Error: ' })
+      for (const b of content) {
+        if (b.type === 'text' && b.text) parts.push({ type: 'input_text', text: b.text })
+        if (b.type !== 'image') continue
+        const ref = b.attachment, version = images.get(ref.attachmentId)
+        parts.push({ type: 'input_text', text: requestImageHandleText(ref, version, access?.(ref)) },
+          { type: 'input_image', detail: 'auto', image_url: 'data:' + version.mediaType + ';base64,' + Buffer.from(version.data).toString('base64') })
+      }
+      input.push(role === 'tool' ? { type: 'function_call_output', call_id: toolCallId, output: parts } : { role, content: parts })
+      continue
     }
     if (role !== 'assistant') {
       const text = content.filter(b => b.type === 'text').map(b => b.text).join('')
@@ -45,8 +80,8 @@ function history({ messages, system, model }) {
   return input
 }
 
-function request(options, names) {
-  const body = { model: options.model, input: history(options), stream: true, store: false }
+function request(options, names, images, access) {
+  const body = { model: options.model, input: history(options, images, access), stream: true, store: false }
   const effort = options.reasoningEffort === 'off' ? 'none' : options.reasoningEffort
   if (effort) body.reasoning = { effort }
   if (effort !== 'none') body.include = ['reasoning.encrypted_content']
@@ -65,6 +100,7 @@ function request(options, names) {
 function failure(error, signal) {
   if (signal?.aborted || error?.name === 'AbortError') return new LlmError('请求已取消。', 'ABORTED')
   if (error instanceof LlmError) return error
+  if (error instanceof AuthError) return new LlmError(error.message, 'AUTH')
   if (error?.code === 'context_length_exceeded') return new LlmError('会话超过模型上下文长度，请压缩后重试。', 'CONTEXT_WINDOW_EXCEEDED')
   if (error?.status === 401) return new LlmError('请重新登录 ChatGPT。', 'AUTH')
   if (error?.status === 403) return new LlmError('当前账号无权使用该服务。', 'AUTH')
@@ -99,7 +135,7 @@ function callBlock(item, names) {
 }
 
 // Deltas are previews. Only completed output may commit calls for the DSH tool executor.
-async function* chunks(events, names, signal) {
+async function* chunks(events, names, signal, waiting) {
   const open = new Map()
   const done = []
   for await (const event of events) {
@@ -148,7 +184,10 @@ async function* chunks(events, names, signal) {
         ids.add(block.id)
       } else if (item.type === 'message' && (!item.role || item.role === 'assistant')) {
         const text = item.content.map(p => p.text ?? p.refusal ?? '').join('')
-        if (!text) continue
+        // While DSH awaits a child, the model can explicitly end with a zero-length final message.
+        const silentWait = waiting && item.status === 'completed' && item.phase === 'final_answer' &&
+          item.content.some(p => p.type === 'output_text' && p.text === '')
+        if (!text && !silentWait) throw new LlmError('ChatGPT 没有返回答案。', 'EMPTY_RESPONSE')
         block = { type: 'text', text }
       } else {
         throw new LlmError('ChatGPT 返回了不支持的内容。', 'UNSUPPORTED_CONTENT')
@@ -191,7 +230,7 @@ export class ChatGPTAdapter extends LlmAdapter {
   async listModels(_provider, signal) {
     try {
       const models = await this.provider.models(signal)
-      return models.map(model => ({ ...model, provider: PROVIDER, inputModalities: ['text'] }))
+      return models.map(model => ({ ...model, provider: PROVIDER }))
     } catch (error) {
       throw failure(error, signal)
     }
@@ -207,10 +246,18 @@ export class ChatGPTAdapter extends LlmAdapter {
     const { signal } = options
     try {
       signal?.throwIfAborted()
-      this.provider.allow(options)
+      const task = this.provider.allow(options)
       const names = new Map()
-      const events = await this.provider.stream(request(options, names), signal)
-      yield* chunks(events, names, signal)
+      const access = this.provider.imageAccess
+      let images
+      if (options.messages.some(m => m.content.some(b => b.type === 'image'))) {
+        const messages = projectOffloadedImages(options.messages, ref => offloadedImageText(ref, access?.(ref)))
+        options = { ...options, messages }
+        images = await imagesFor(this, options)
+        this.provider.allow(options)
+      }
+      const events = await this.provider.stream(request(options, names, images, access), signal, task)
+      yield* chunks(events, names, signal, task?.waiting)
     } catch (error) {
       throw failure(error, signal)
     }
