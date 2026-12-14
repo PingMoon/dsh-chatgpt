@@ -1,0 +1,53 @@
+{
+  "name": "dsh-chatgpt",
+  "version": "0.2.1",
+  "private": true,
+  "license": "MIT",
+  "repository": "github:PingMoon/dsh-chatgpt",
+  "description": "PingMoon Connect · 在 DSH 主会话中使用 ChatGPT 账号授权的模型",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./client": "./src/client.js"
+  },
+  "files": [
+    "src",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "PRIVACY.md"
+  ],
+  "engines": {
+    "node": ">=22.18.0",
+    "dsh": "0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-models",
+        "@deepseek-ai/dsh-client-ui-connector-account"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@napi-rs/keyring": "2.1.3",
+    "jose": "6.3.1",
+    "openai": "7.59.0",
+    "undici": "7.30.2"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-credentials": "0.3.0-rc.2"
+  }
+}

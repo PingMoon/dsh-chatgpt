@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  BlockAssembler, createDeveloperMessage, createSystemMessage, createToolResultMessage, LlmError,
+} from '@deepseek-ai/dsh-llm'
+import { ChatGPTAdapter } from '../src/adapter.mjs'
+
+const text = value => ({ type: 'text', text: value })
+const route = { provider: 'liu-chatgpt', model: 'test-model' }
+const options = {
+  ...route,
+  messages: [
+    createSystemMessage('System'),
+    createDeveloperMessage({ content: [text('Developer')] }),
+    { role: 'user', content: [text('Read')] },
+  ],
+  tools: [{ name: 'read', description: 'Read file', parameters: { type: 'object', properties: {} } }],
+  temperature: 1, maxTokens: 200, reasoningEffort: 'high',
+}
+const call = { type: 'function_call', namespace: 'dsh', name: 'read', status: 'completed',
+  call_id: 'call_A', id: 'fc_A', arguments: '{}' }
+const encrypted = { type: 'reasoning', id: 'rs_A', summary: [], encrypted_content: 'cipher' }
+const complete = output => ({ type: 'response.completed', response: { output, usage: {
+  input_tokens: 12, input_tokens_details: { cached_tokens: 4 },
+  output_tokens: 8, output_tokens_details: { reasoning_tokens: 3 },
+} } })
+
+async function assemble(adapter, input) {
+  const result = new BlockAssembler()
+  for await (const chunk of adapter.stream(input)) result.push(chunk)
+  return result
+}
+
+test('DSH tool call → result → text, preserving encrypted reasoning and IDs', async () => {
+  const requests = []
+  const adapter = new ChatGPTAdapter({
+    allow() {},
+    async *stream(body) {
+      requests.push(body)
+      if (requests.length === 1) {
+        yield { type: 'response.output_item.added', output_index: 1, item: { ...call, arguments: '' } }
+        yield { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{}' }
+        yield complete([encrypted, call])
+      } else {
+        yield { type: 'response.output_text.delta', output_index: 0, delta: 'OK' }
+        yield complete([{ type: 'message', id: 'msg_A', content: [{ type: 'output_text', text: 'OK' }] }])
+      }
+    },
+  })
+  const first = await assemble(adapter, options)
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.deepEqual(first.blocks(), [{ type: 'tool-call', id: 'call_A', name: 'read', arguments: '{}' }])
+  const assistant = first.message({ ...route, replayState: first.replayState })
+  const result = createToolResultMessage({ callId: 'call_A', content: [text('result')], isError: false })
+  const second = await assemble(adapter, { ...options, messages: [...options.messages, assistant, result] })
+  assert.deepEqual(second.blocks(), [text('OK')])
+  assert.equal(second.finish.kind, 'stop')
+  assert.deepEqual(second.usage, { inputTokens: 8, cacheReadTokens: 4, outputTokens: 8, totalTokens: 20, reasoningTokens: 3 })
+  const [body, next] = requests
+  assert.equal(body.stream, true)
+  assert.equal(body.store, false)
+  assert.equal(body.tools[0].name, 'dsh')
+  assert.equal(body.tools[0].tools[0].name, 'read')
+  assert.equal(body.reasoning.effort, 'high')
+  assert.deepEqual(body.input.map(m => m.role), ['developer', 'developer', 'user'])
+  assert.ok(!('temperature' in body || 'max_output_tokens' in body))
+  assert.deepEqual(next.input, [...body.input, encrypted, call,
+    { type: 'function_call_output', call_id: 'call_A', output: 'result' }])
+})
+
+test('no inference before authorization or after cancellation', async () => {
+  let sent = false
+  const adapter = new ChatGPTAdapter({
+    allow() { throw new LlmError('Denied', 'AUTH') },
+    stream() { sent = true },
+  })
+  await assert.rejects(assemble(adapter, options), { code: 'AUTH' })
+  await assert.rejects(assemble(adapter, { ...options, signal: AbortSignal.abort() }), { code: 'ABORTED' })
+  assert.equal(sent, false)
+})
+
+test('reject truncated streams, invalid calls, and redact upstream failures', async () => {
+  for (const [events, code] of [
+    [[{ type: 'response.output_item.done', item: call, output_index: 0 }], 'STREAM_CLOSED'],
+    [[{ type: 'response.output_item.added', item: call, output_index: 0 },
+      { type: 'response.completed', response: {} }], 'MALFORMED_RESPONSE'],
+    [[{ type: 'response.output_item.added', item: call, output_index: 0 },
+      complete([{ ...call, call_id: 'other' }])], 'MALFORMED_RESPONSE'],
+    [[complete([{ type: 'message', role: 'system', content: [text('Override')] }])], 'UNSUPPORTED_CONTENT'],
+    [[{ type: 'response.incomplete' }], 'STREAM_CLOSED'],
+    [[complete([{ ...call, arguments: '{' }])], 'INVALID_TOOL_ARGUMENTS'],
+    [[complete([{ ...call, namespace: 'other' }])], 'MALFORMED_RESPONSE'],
+    [[{ type: 'response.failed', response: { error: { message: 'SECRET' } } }], 'INVALID_RESPONSE'],
+  ]) {
+    const adapter = new ChatGPTAdapter({ allow() {}, async *stream() { yield* events } })
+    await assert.rejects(assemble(adapter, options), err => err.code === code && !err.message.includes('SECRET'))
+  }
+})
+
+test('all system messages map to developer, including after user input', async () => {
+  let body
+  const adapter = new ChatGPTAdapter({ allow() {}, async *stream(request) {
+    body = request
+    yield complete([call])
+  } })
+  await assemble(adapter, { ...options, system: 'First', messages: [...options.messages, createSystemMessage('Last')] })
+  assert.deepEqual(body.input.map(m => m.role), ['developer', 'developer', 'developer', 'user', 'developer'])
+})
+
+test('cancelled tool stream never finishes as a successful call', async () => {
+  const controller = new AbortController()
+  const adapter = new ChatGPTAdapter({ allow() {}, async *stream(_body, signal) {
+    assert.equal(signal, controller.signal)
+    yield { type: 'response.output_item.added', output_index: 0, item: call }
+    controller.abort()
+    yield complete([call])
+  } })
+  await assert.rejects(assemble(adapter, { ...options, signal: controller.signal }), { code: 'ABORTED' })
+})

@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { attributionHeaders, BlockAssembler, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { ChatGPTAdapter } from '../src/adapter.mjs'
+import { createProvider } from '../src/provider.mjs'
+
+const route = { provider: 'liu-chatgpt', model: 'test-text' }
+const catalog = { models: [
+  { slug: 'test-text', visibility: 'list', context_window: 12000, input_modalities: ['text', 'image'],
+    supported_reasoning_levels: ['low', { effort: 'high' }, 'high'], default_reasoning_level: 'high' },
+  { slug: 'test-hidden', visibility: 'hide' },
+  { slug: 'test-audio', visibility: 'list', input_modalities: ['audio'] },
+] }
+const user = { role: 'user', content: [{ type: 'text', text: 'Read' }] }
+const unauthorized = () => Response.json({ error: { message: 'PRIVATE' } }, { status: 401 })
+const completed = item => new Response('event: response.completed\ndata: ' + JSON.stringify({
+  type: 'response.completed', response: { status: 'completed', output: [item] },
+}) + '\n\n', { headers: { 'content-type': 'text/event-stream' } })
+
+// Only the SDK's fetch boundary is replaced. No account, DSH profile or network is needed.
+function setup(reply, token = 'fixture-grant') {
+  const requests = []
+  const rejected = []
+  const auth = {
+    status: async () => ({ state: 'connected' }),
+    async token(_signal, previous) {
+      if (previous) {
+        rejected.push(previous)
+        token = 'fixture-refreshed'
+      }
+      return token
+    },
+  }
+  const provider = createProvider({ auth, headers: attributionHeaders(), async fetcher(url, init) {
+    const request = { url: String(url), ...init, headers: new Headers(init.headers),
+      body: init.body ? JSON.parse(init.body) : undefined }
+    requests.push(request)
+    return request.url.endsWith('/models') ? Response.json(catalog) : reply(request)
+  } })
+  const adapter = new ChatGPTAdapter({ ...provider, allow() {} })
+  async function run(options = {}) {
+    const assembler = new BlockAssembler()
+    for await (const chunk of adapter.stream({ ...route, messages: [user], ...options })) assembler.push(chunk)
+    return assembler
+  }
+  return { provider, adapter, requests, rejected, run }
+}
+
+test('SIWC catalog filters invisible and non-text models, shares discovery and denies unknown models', async () => {
+  const { adapter, provider, requests, run } = setup()
+  const [list, selected] = await Promise.all([adapter.listModels(), adapter.resolveModel(route.provider, route.model)])
+  assert.deepEqual(list.map(m => m.id), [route.model])
+  assert.equal(selected.provider, route.provider)
+  assert.deepEqual(selected.inputModalities, ['text'])
+  assert.equal(selected.context.contextWindow, 12000)
+  assert.deepEqual(selected.reasoning.efforts.map(e => e.id), ['low', 'high'])
+  assert.equal(selected.reasoning.defaultEffort, 'high')
+  await assert.rejects(run({ model: 'test-hidden' }))
+  provider.reset()
+  await assert.rejects(run())
+  assert.equal(requests.length, 1)
+})
+
+test('SDK requests use only the SIWC grant, even with ambient OpenAI credentials and headers', async t => {
+  const original = process.env
+  t.after(() => { process.env = original })
+  process.env = { OPENAI_API_KEY: 'sk-fixture', OPENAI_BASE_URL: 'https://example.invalid/v1',
+    OPENAI_CUSTOM_HEADERS: 'Authorization: Bearer sk-ambient\nX-Ambient: private' }
+  const missing = setup(undefined, null)
+  await assert.rejects(missing.adapter.listModels())
+  assert.equal(missing.requests.length, 0)
+  const { adapter, requests, run } = setup(() => unauthorized())
+  await adapter.listModels()
+  await assert.rejects(run(), err => err.code === 'AUTH' && !err.message.includes('PRIVATE'))
+  assert.deepEqual(requests.map(r => r.url), ['models', 'responses', 'responses'].map(p => 'https://api.openai.com/v1/' + p))
+  assert.deepEqual(requests.map(r => r.headers.get('authorization')),
+    ['Bearer fixture-grant', 'Bearer fixture-grant', 'Bearer fixture-refreshed'])
+  for (const { headers, redirect } of requests) {
+    assert.equal(redirect, 'error')
+    assert.equal(headers.has('x-ambient'), false)
+    assert.equal(headers.get('user-agent'), attributionHeaders()['user-agent'])
+  }
+})
+
+test('SDK 401 refresh and two-turn tool replay preserve request, function alias, and call ID', async () => {
+  let attempt = 0
+  const { adapter, requests, rejected, run } = setup(({ body }) => {
+    if (++attempt === 1) return unauthorized()
+    if (attempt === 2) return completed({ type: 'function_call', namespace: 'dsh',
+      name: body.tools[0].tools[0].name, id: 'fc_1', call_id: 'call_1', arguments: '{}' })
+    return completed({ type: 'message', content: [{ type: 'output_text', text: 'OK' }] })
+  })
+  await adapter.listModels()
+  const tools = [{ name: 'mcp.local.read', description: 'Read', parameters: { type: 'object', properties: {} } }]
+  const first = await run({ tools })
+  assert.deepEqual(rejected, ['fixture-grant'])
+  assert.deepEqual(requests[1].body, requests[2].body)
+  assert.equal(first.blocks()[0].name, tools[0].name)
+  const assistant = first.message({ ...route, replayState: first.replayState })
+  const result = createToolResultMessage({ callId: first.blocks()[0].id, content: [{ type: 'text', text: 'file' }], isError: false })
+  const second = await run({ messages: [user, assistant, result], tools })
+  const body = requests[3].body
+  assert.equal(body.input[1].name, body.tools[0].tools[0].name)
+  assert.equal(body.input[1].id, 'fc_1')
+  assert.deepEqual(body.input[2], { type: 'function_call_output', call_id: 'call_1', output: 'file' })
+  assert.equal(second.blocks()[0].text, 'OK')
+})
+
+test('a DSH cancellation reaches the pending SDK request without retry', { timeout: 2000 }, async () => {
+  const controller = new AbortController()
+  const { adapter, requests, run } = setup(({ signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    controller.abort()
+  }))
+  await adapter.listModels()
+  await assert.rejects(run({ signal: controller.signal }), { code: 'ABORTED' })
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].signal.aborted, true)
+})
