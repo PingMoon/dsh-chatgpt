@@ -1,6 +1,6 @@
 {
   "name": "dsh-chatgpt",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "license": "MIT",
   "repository": "github:PingMoon/dsh-chatgpt",
@@ -48,6 +48,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-timeout": "0.3.0-rc.2",
     "@deepseek-ai/dsh-credentials": "0.3.0-rc.2"
   }
 }

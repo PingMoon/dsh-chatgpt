@@ -1,8 +1,5 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 
-// Notices can join a prompt or a running step. None is an instruction to start a turn.
-const notices = new Set(['user-approval', 'working-directory', 'plan-mode', 'repeat-tool-reminder',
-  'timeline-priority', 'tool-jobs', 'cua-held-inputs', 'cua-inputs-released', 'cua-activity', 'model-selection'])
 const wakeups = new Set(['schedule', 'goal', 'session-auto-resume', 'tool-jobs'])
 const owner = source => source?.kind === 'user' && source.principal === undefined
 
@@ -22,7 +19,10 @@ export function createTurnGuard(ctx) {
 
   ctx.on('session/event', (session, { type, data }) => {
     const s = state(session)
-    if (type === 'turn/end') s.signal = undefined
+    if (type === 'turn/start' || type === 'turn/end') {
+      s.contextCount = 0
+      s.signal = s.agent = s.denial = undefined
+    }
     if (s.signal && (type === 'tool/call' || type === 'tool/ptc-dispatch-start') && data.name === 'ask_user_question') {
       (s.questions ??= new Set()).add(data.subCallId ?? data.callId)
     }
@@ -42,6 +42,9 @@ export function createTurnGuard(ctx) {
       if (type === 'plugin:timeline/remove' && data.treeId) s.timeline = { treeId: data.treeId }
     }
     if (type === 'agent/inbox/spliced') {
+      // AgentLoop.Inbox.claim drains next-step first, then at most one next-turn
+      // prompt. Read the actual claim, including restored items, never a canceled splice.
+      if (data.target === 'next-step' && data.removedCount && !data.outcome) s.contextCount = data.removedCount
       for (const m of data.inserted) {
         const source = m.source
         if (owner(source) && !source.rpcId && ['plan', 'goal'].includes(s.command?.name)) s.pending.set(m, 'command')
@@ -49,8 +52,6 @@ export function createTurnGuard(ctx) {
             ((edit.messageId && m.id === edit.messageId) ||
              (edit.treeId && m.content?.length === 1 && m.content[0].text?.includes('(' + edit.treeId + ')'))))
           s.pending.set(m, 'command')
-        // DSH injects schedule edits without waking the agent, but uses the same kind for reminders.
-        if (data.target === 'next-step' && source?.kind === 'schedule') s.pending.set(m, 'notice')
         if (data.target === 'next-turn' && wakeups.has(source?.kind)) s.pending.set(m, 'background')
         // Record the sender's grant at delivery. It can go idle before the recipient starts.
         if (source?.kind === 'agent-message' || source?.kind === 'team-message') {
@@ -70,17 +71,26 @@ export function createTurnGuard(ctx) {
   })
 
   // Inspect the claimed inbox, before hooks append user-role snapshots to the history.
-  ctx.on('agent/pre-step', ({ agent: { session }, step, messages, signal }, next) => {
+  ctx.on('agent/pre-step', ({ agent, step, messages, signal }, next) => {
+    const { session } = agent
     const s = state(session)
+    const contextCount = s.contextCount ?? 0
+    s.contextCount = 0
     const child = session.header.origin === 'subagent'
-    if (step !== 1 && (!s.task || s.signal !== signal)) {
+    if (step !== 1 && (!s.task || !s.signal || s.signal.aborted || (s.signal !== signal && s.agent !== agent))) {
       s.signal = undefined
       return next()
     }
     let task = step === 1 ? undefined : s.task
-    for (const msg of messages) {
+    s.denial = undefined
+    for (const [index, msg] of messages.entries()) {
       const source = msg.source
-      if (!source || source.principal !== undefined) { task = undefined; break }
+      if (source?.principal !== undefined) {
+        s.denial = '其他参与者的消息不能使用本机 ChatGPT 套餐。请由本人在本机主会话发起。'
+        task = undefined
+        break
+      }
+      if (!source?.kind) { task = undefined; break }
       const { kind } = source
       const pending = s.pending.get(msg)
       s.pending.delete(msg)
@@ -88,7 +98,6 @@ export function createTurnGuard(ctx) {
         task = { grant: s.task?.grant ?? {}, background: true }
         continue
       }
-      if (notices.has(kind) || pending === 'notice') continue
       if (kind === 'user-question-reply' && source.outcome === 'answered' && source.callId &&
           s.questions?.delete(source.callId) && s.task) {
         task ??= s.task
@@ -117,11 +126,17 @@ export function createTurnGuard(ctx) {
           if (task === from.task) continue
         }
       }
+      // Steering shares this queue with native tool results, snapshots and instructions.
+      // Data can accompany a grant, but can never create one or impersonate a sender.
+      if (index < contextCount && source.form !== 'relay' && !source.senderId && !source.senderSessionId &&
+          !['user', 'retry', 'user-question-reply', 'subagent-settled', 'agent-message', 'team-message',
+            'goal', 'session-auto-resume'].includes(kind)) continue
       task = undefined
       break
     }
     if (!task) s.children = s.questions = undefined
     s.task = task
+    s.agent = task && agent
     s.signal = task && signal
     return next()
   }, { prepend: true })
@@ -132,11 +147,13 @@ export function createTurnGuard(ctx) {
     if (signal && session?.header && s && (session.header.origin !== 'side' || session.header.parentSession)) {
       if (purpose === 'compaction' && s.compacting) return s.compacting
       if (s.signal && !s.signal.aborted && s.task) {
-        if (!purpose && s.signal === signal) return { ...s.task, waiting: Boolean(s.children?.size) }
+        if (!purpose && (s.signal === signal || ctx.get?.('agents')?.currentInitiator() === s.agent)) {
+          return { ...s.task, waiting: Boolean(s.children?.size) }
+        }
         if (['auto-review', 'session-title', 'timeline-report'].includes(purpose)) return s.task
       }
     }
-    throw new LlmError('未能确认请求来自本人的 DSH 主会话或关联任务。请在本机重新发起任务。', 'UNSUPPORTED_OPTION')
+    throw new LlmError(s?.denial ?? 'ChatGPT 未找到本机主会话或关联任务的授权。请检查任务来源或登录状态。', 'UNSUPPORTED_OPTION')
   }
   allow.reset = () => { sessions = new WeakMap() }
   return allow

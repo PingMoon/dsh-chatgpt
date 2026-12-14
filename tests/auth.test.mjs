@@ -337,9 +337,16 @@ test('logout between a tool call and its result cannot forward the old turn to t
   const { options } = fixture()
   const session = { id: 'test', header: {} }
   const signal = new AbortController().signal
-  const events = {}, requests = []
+  const events = {}, requests = [], cancelled = []
+  const agents = [
+    ['running', 'liu-chatgpt'], ['idle', 'liu-chatgpt'], ['running', 'deepseek'],
+  ].map(([status, provider]) => ({
+    status, session: { requestContext: () => ({ provider }) },
+    cancel: (cause, options) => cancelled.push([status, provider, cause.kind, options.keepInbox]),
+  }))
   let record, key = null, adapter
   const actions = mount({
+    get: name => name === 'agents' ? { list: () => agents } : undefined,
     profileContext: { dir: 'mock' },
     credentials: {
       readRecord: async () => record,
@@ -371,6 +378,7 @@ test('logout between a tool call and its result cannot forward the old turn to t
   start(1, messages)
   assert.equal((await send(messages)).at(-1).reason.kind, 'tool-calls')
   assert.equal((await actions.logout()).revoked, true)
+  assert.deepEqual(cancelled, [['running', 'liu-chatgpt', 'hook', true]])
   options.clientId = 'another-client'
   options.sub = 'another-user'
   assert.equal((await actions.login(true, () => {})).state, 'connected')

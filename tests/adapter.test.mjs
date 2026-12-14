@@ -110,12 +110,29 @@ test('all system messages map to developer, including after user input', async (
 test('cancelled tool stream never finishes as a successful call', async () => {
   const controller = new AbortController()
   const adapter = new ChatGPTAdapter({ allow() {}, async *stream(_body, signal) {
-    assert.equal(signal, controller.signal)
+    assert.equal(signal.aborted, false)
     yield { type: 'response.output_item.added', output_index: 0, item: call }
     controller.abort()
+    assert.equal(signal.aborted, true)
     yield complete([call])
   } })
   await assert.rejects(assemble(adapter, { ...options, signal: controller.signal }), { code: 'ABORTED' })
+})
+
+test('a stalled response is closed by the DSH idle watchdog and cannot replay a partial tool call', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const reading = Promise.withResolvers()
+  const adapter = new ChatGPTAdapter({ allow() {}, async *stream(_body, signal) {
+    yield { type: 'response.output_item.added', output_index: 0, item: call }
+    reading.resolve(signal)
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+  } })
+  const result = assemble(adapter, options)
+  const signal = await reading.promise
+  t.mock.timers.tick(300_000)
+  assert.equal(signal.aborted, true)
+  await assert.rejects(result, { code: 'STREAM_CLOSED' })
+  assert.ok(!adapter.providerRetryPolicy().retryableCodes.includes('STREAM_CLOSED'))
 })
 
 test('user images and read_image results preserve ordering, offload and DSH attachment access', async () => {

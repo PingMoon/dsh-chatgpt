@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import OpenAI from 'openai'
+import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { AuthError } from './auth.mjs'
 import {
   LlmAdapter, LlmError, offloadedImageText, projectOffloadedImages, requestImageHandleText, resolveRetryPolicy,
@@ -97,7 +99,7 @@ function request(options, names, images, access) {
   return body
 }
 
-function failure(error, signal) {
+function failure(error, signal, opening = false) {
   if (signal?.aborted || error?.name === 'AbortError') return new LlmError('请求已取消。', 'ABORTED')
   if (error instanceof LlmError) return error
   if (error instanceof AuthError) return new LlmError(error.message, 'AUTH')
@@ -108,6 +110,11 @@ function failure(error, signal) {
     return new LlmError('已达到套餐或应用的使用上限，请在设置 → 模型 → ChatGPT 中管理用量。', 'QUOTA')
   }
   if (error?.status === 429 || error?.code === 'rate_limit_exceeded') return new LlmError('请求过于频繁，请稍后重试。', 'RATE_LIMIT')
+  if (opening) {
+    if (error instanceof OpenAI.APIConnectionTimeoutError) return new LlmError('连接 ChatGPT 超时。', 'TIMEOUT')
+    if (error instanceof OpenAI.APIConnectionError) return new LlmError('无法连接 ChatGPT。', 'TRANSPORT')
+    if (error?.status >= 500) return new LlmError('ChatGPT 服务暂时不可用。', 'SERVER')
+  }
   // SDK errors can contain headers, prompt fragments and credentials. Never attach the original cause.
   return new LlmError('ChatGPT 请求失败，请检查连接和账号状态。', 'INVALID_RESPONSE')
 }
@@ -132,6 +139,21 @@ function callBlock(item, names) {
     throw new LlmError('工具参数必须是 JSON 对象。', 'INVALID_TOOL_ARGUMENTS')
   }
   return { type: 'tool-call', id: item.call_id, name, arguments: item.arguments }
+}
+
+// Like DSH's DeepSeek adapter, time only outstanding reads. An abandoned read
+// can outlive the deadline, so do not wait for its iterator to drain.
+async function* readEvents(events, watchdog) {
+  const iterator = events[Symbol.asyncIterator]()
+  try {
+    for (;;) {
+      const event = await watchdog.next(iterator)
+      if (event.done) return
+      yield event.value
+    }
+  } finally {
+    void iterator.return?.().catch(() => {})
+  }
 }
 
 // Deltas are previews. Only completed output may commit calls for the DSH tool executor.
@@ -224,7 +246,7 @@ export class ChatGPTAdapter extends LlmAdapter {
   }
 
   providerRetryPolicy() {
-    return resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, PROVIDER)
+    return resolveRetryPolicy({ mode: 'normal', maxRetries: 1, retryableCodes: ['TRANSPORT', 'TIMEOUT', 'SERVER'] }, PROVIDER)
   }
 
   async listModels(_provider, signal) {
@@ -244,6 +266,7 @@ export class ChatGPTAdapter extends LlmAdapter {
 
   async *stream(options) {
     const { signal } = options
+    let watchdog, opening = false
     try {
       signal?.throwIfAborted()
       const task = this.provider.allow(options)
@@ -256,10 +279,19 @@ export class ChatGPTAdapter extends LlmAdapter {
         images = await imagesFor(this, options)
         this.provider.allow(options)
       }
-      const events = await this.provider.stream(request(options, names, images, access), signal, task)
-      yield* chunks(events, names, signal, task?.waiting)
+      const body = request(options, names, images, access)
+      watchdog = idleWatchdog(signal, 300_000, 'CHATGPT_IDLE')
+      opening = true
+      const events = await this.provider.stream(body, watchdog.signal, task)
+      opening = false
+      yield* chunks(readEvents(events, watchdog), names, signal, task?.waiting)
     } catch (error) {
-      throw failure(error, signal)
+      if (watchdog && timeoutOf(watchdog.signal, 'CHATGPT_IDLE')) {
+        throw new LlmError('ChatGPT 已连续 5 分钟没有返回数据，请继续本轮任务。', 'STREAM_CLOSED')
+      }
+      throw failure(error, signal, opening)
+    } finally {
+      watchdog?.[Symbol.dispose]()
     }
   }
 }

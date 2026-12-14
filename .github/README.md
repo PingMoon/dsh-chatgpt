@@ -2,7 +2,7 @@
 
 在 **DeepSeek Harness** 中使用自己的 **ChatGPT 套餐**。通过浏览器授权后，就能在原有模型菜单选择账号可用的模型。会话、文件工具和操作审批仍由 DSH 管理。
 
-**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.3.1/dsh-chatgpt-0.3.1-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
+**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.3.2/dsh-chatgpt-0.3.2-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
 
 ![设置 → 模型中的 ChatGPT 账号卡片，使用模拟账号演示](../docs/account.png)
 
@@ -59,7 +59,7 @@ npm pack --ignore-scripts --pack-destination dist
 自行构建时，在已初始化的 Mac 上退出 DSH，然后在仓库根目录运行下方命令。请保留本地 tgz，DSH 会记录这个路径。发布版的双击安装器只接受匹配其内置校验值的包。
 
 ```sh
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.3.1.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.3.2.tgz"
 ```
 
 插件通过 `ctx.llm.registerAdapter` 注册提供商，在 `settings.models.footer` 复用 DSH 账号组件。登录、令牌续期和本机加密见 [auth.mjs](../src/auth.mjs) 与 [store.mjs](../src/store.mjs)。请求来源校验见 [turns.mjs](../src/turns.mjs)，模型请求和工具转换见 [provider.mjs](../src/provider.mjs) 与 [adapter.mjs](../src/adapter.mjs)。

@@ -11,11 +11,18 @@ function host() {
     const session = { id, header: parentSession ? { parentSession, origin } : {} }
     sessions.set(id, session)
     let signal
+    const agent = { session }
     return {
       id,
       step(step, ...messages) {
         if (step === 1) signal = new AbortController().signal
-        events['agent/pre-step']({ agent: { session }, signal, step, messages }, () => {})
+        events['agent/pre-step']({ agent, signal, step, messages }, () => {})
+      },
+      claim(step, contexts, prompt) {
+        // AgentLoop.Inbox.claim consumes next-step first, then at most one next-turn prompt.
+        if (contexts.length) this.event('agent/inbox/spliced', { target: 'next-step', removedCount: contexts.length, inserted: [] })
+        if (prompt) this.event('agent/inbox/spliced', { target: 'next-turn', removedCount: 1, inserted: [] })
+        this.step(step, ...contexts, ...(prompt ? [prompt] : []))
       },
       event(type, data = {}) { events['session/event'](session, { type, data }) },
       send(purpose) { return allow({ sessionId: id, signal: purpose ? new AbortController().signal : signal, purpose }) },
@@ -26,11 +33,11 @@ function host() {
 
 test('local prompt, permission changes, tool reminders and asynchronous DSH review use the same grant', () => {
   const h = host(), s = h.open('root')
-  s.step(1, message({ kind: 'user-approval' }), message(owner))
+  s.claim(1, [message({ kind: 'user-approval' })], message(owner))
   const main = s.send()
   for (const purpose of ['auto-review', 'session-title', 'timeline-report']) assert.equal(s.send(purpose).grant, main.grant)
   for (const kind of ['working-directory', 'plan-mode', 'repeat-tool-reminder', 'tool-jobs', 'timeline-priority']) {
-    s.step(2, message({ kind, form: 'notice' }))
+    s.claim(2, [message({ kind, form: 'notice' })])
     assert.equal(s.send().grant, main.grant)
   }
   s.event('turn/end')
@@ -43,20 +50,73 @@ test('local prompt, permission changes, tool reminders and asynchronous DSH revi
   assert.throws(() => s.send('session-title'))
 })
 
+test('PPT render and other DSH next-step contexts continue the same turn without a per-tool allowlist', () => {
+  const s = host().open('root')
+  s.claim(1, [message({ kind: 'agent-instructions', form: 'instructions' })], message(owner))
+  const { grant } = s.send()
+  for (let step = 2; step <= 8; step++) s.step(step)
+  const image = { ...message({ kind: 'ptc-mode' }), content: [{ type: 'image' }] }
+  s.event('agent/inbox/spliced', { target: 'next-step', inserted: [image] })
+  s.claim(9, [image])
+  assert.equal(s.send().grant, grant)
+  s.claim(10, [message({ kind: 'future-context' }), message({ kind: 'tool-jobs' })])
+  assert.equal(s.send('auto-review').grant, grant)
+  s.event('turn/end')
+  s.claim(1, [image])
+  assert.throws(() => s.send())
+  s.claim(1, [message(owner)], image)
+  assert.throws(() => s.send())
+  s.claim(1, [image], message({ kind: 'retry', rpcId: 'resume' }))
+  s.send()
+})
+
+test('a context batch cannot conceal a different caller, a new task or an unrelated agent', () => {
+  for (const source of [
+    { kind: 'ptc-mode', principal: 'guest' }, { kind: 'user' }, { kind: 'retry' },
+    { kind: 'agent-message', senderSessionId: 'other' }, { kind: 'new-agent', form: 'relay' },
+    { kind: 'goal' }, { kind: 'session-auto-resume' }, { kind: 'subagent-settled', senderSessionId: 'other' },
+    { kind: 'user-question-reply', callId: 'other', outcome: 'answered' },
+  ]) {
+    const s = host().open('root')
+    s.step(1, message(owner))
+    s.claim(2, [message({ kind: 'ptc-mode' }), message(source)])
+    assert.throws(() => s.send())
+    assert.throws(() => s.send('auto-review'))
+  }
+})
+
+test('a derived signal works only inside the live initiating DSH driver', () => {
+  const events = {}, session = { id: 'A', header: {} }, agent = { session }
+  let current = agent
+  const allow = createTurnGuard({
+    sessions: new Map([[session.id, session]]), on(type, cb) { events[type] = cb },
+    get: () => ({ currentInitiator: () => current }),
+  })
+  const controller = new AbortController()
+  const send = () => allow({ sessionId: 'A', signal: AbortSignal.any([controller.signal]) })
+  events['agent/pre-step']({ agent, step: 1, signal: controller.signal, messages: [message(owner)] }, () => {})
+  send()
+  current = { session }
+  assert.throws(send)
+  current = agent
+  controller.abort()
+  assert.throws(send)
+})
+
 test('local plan input is attributed during command execution and cannot be reused', () => {
   const s = host().open('root')
   const note = message({ kind: 'plan-mode', form: 'notice' }), task = message({ kind: 'user' })
   s.event('command/run', { commandId: 'p', name: 'plan', source: { kind: 'user' } })
   s.event('agent/inbox/spliced', { inserted: [note, task] })
   s.event('command/done', { commandId: 'p' })
-  s.step(1, note, task)
+  s.claim(1, [note, task])
   s.send()
   s.event('turn/end')
   for (const m of [task, message({ kind: 'user' })]) {
     s.step(1, m)
     assert.throws(() => s.send())
   }
-  s.step(1, note, message(owner))
+  s.claim(1, [note], message(owner))
   s.send()
 })
 
@@ -158,7 +218,7 @@ test('a schedule edit is injected into the next step, unlike a reminder that wak
   const s = host().open('root')
   const notice = message({ kind: 'schedule' })
   s.event('agent/inbox/spliced', { target: 'next-step', inserted: [notice] })
-  s.step(1, notice, message(owner))
+  s.claim(1, [notice], message(owner))
   assert.ok(!s.send().background)
   s.step(2, notice)
   assert.throws(() => s.send())

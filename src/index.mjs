@@ -34,6 +34,12 @@ export function mount(ctx, io = {}) {
     store, openBrowser: io.openBrowser ?? openBrowser, fetcher: transport.fetcher,
     onInvalidated() {
       reset()
+      // Match DSH's account provider. A tool can still be running between two requests.
+      for (const agent of ctx.get?.('agents')?.list() ?? []) {
+        if (agent.status === 'running' && agent.session.requestContext()?.provider === name) {
+          agent.cancel({ kind: 'hook', reason: 'liu-chatgpt/signed-out' }, { keepInbox: true })
+        }
+      }
       if (!stopped) { changed(); update?.() }
     },
   })
@@ -76,7 +82,8 @@ export function mount(ctx, io = {}) {
     let message
     try { await provider.refresh() }
     catch (error) {
-      message = error instanceof AuthError ? error.message : '模型加载失败。请检查网络后刷新模型。'
+      message = error instanceof AuthError ? error.message : provider.count()
+        ? '刷新失败，已保留上次的模型列表。请检查网络后重试。' : '模型加载失败。请检查网络后刷新模型。'
     }
     changed()
     return { ...await status(), message }

@@ -18,7 +18,7 @@ const completed = item => new Response('event: response.completed\ndata: ' + JSO
 }) + '\n\n', { headers: { 'content-type': 'text/event-stream' } })
 
 // Only the SDK's fetch boundary is replaced. No account, DSH profile or network is needed.
-function setup(reply, token = 'fixture-grant') {
+function setup(reply, token = 'fixture-grant', discover = () => Response.json(catalog)) {
   const requests = []
   const rejected = []
   const auth = {
@@ -35,7 +35,7 @@ function setup(reply, token = 'fixture-grant') {
     const request = { url: String(url), ...init, headers: new Headers(init.headers),
       body: init.body ? JSON.parse(init.body) : undefined }
     requests.push(request)
-    return request.url.endsWith('/models') ? Response.json(catalog) : reply(request)
+    return request.url.endsWith('/models') ? discover() : reply(request)
   } })
   const adapter = new ChatGPTAdapter({ ...provider, allow() {} })
   async function run(options = {}) {
@@ -118,20 +118,43 @@ test('a DSH cancellation reaches the pending SDK request without retry', { timeo
   assert.equal(requests[1].signal.aborted, true)
 })
 
-test('a reset before HTTP headers is retried once, an interrupted stream is never replayed', async () => {
-  let count = 0
+test('catalog refresh keeps the last good selection available until a new catalog replaces it', async () => {
+  let discover = () => Response.json(catalog)
+  const { adapter, provider, run } = setup(() => completed({ type: 'message', content: [{ text: 'OK' }] }),
+    'fixture', () => discover())
+  await adapter.listModels()
+  const pending = Promise.withResolvers()
+  discover = () => pending.promise
+  const refresh = provider.refresh()
+  assert.equal((await run()).blocks()[0].text, 'OK')
+  pending.resolve(Response.json({}, { status: 503 }))
+  await assert.rejects(refresh)
+  assert.equal((await run()).blocks()[0].text, 'OK')
+  discover = () => Response.json({ models: [] })
+  await provider.refresh()
+  await assert.rejects(run())
+})
+
+test('only transient opening failures reach the DSH retry policy, never a partial stream', async () => {
   const socket = () => new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'UND_ERR_SOCKET' }) })
-  const client = setup(() => {
-    if (!count++) throw socket()
-    return completed({ type: 'message', content: [{ type: 'output_text', text: 'recovered' }] })
-  })
-  await client.adapter.listModels()
-  assert.equal((await client.run()).blocks()[0].text, 'recovered')
-  assert.equal(count, 2)
+  for (const [response, code] of [
+    [() => { throw socket() }, 'TRANSPORT'],
+    [() => Response.json({}, { status: 503 }), 'SERVER'],
+    [() => Response.json({}, { status: 403 }), 'AUTH'],
+    [() => Response.json({ error: { code: 'insufficient_quota' } }, { status: 429 }), 'QUOTA'],
+  ]) {
+    const client = setup(response)
+    const policy = client.adapter.providerRetryPolicy()
+    assert.equal(policy.maxRetries, 1)
+    await client.adapter.listModels()
+    await assert.rejects(client.run(), { code })
+    assert.equal(policy.retryableCodes.includes(code), ['TRANSPORT', 'SERVER'].includes(code))
+    assert.equal(client.requests.length, 2)
+  }
   const interrupted = setup(() => new Response(new ReadableStream({
     start(controller) { controller.error(socket()) },
   }), { headers: { 'content-type': 'text/event-stream' } }))
   await interrupted.adapter.listModels()
-  await assert.rejects(interrupted.run())
+  await assert.rejects(interrupted.run(), err => !interrupted.adapter.providerRetryPolicy().retryableCodes.includes(err.code))
   assert.equal(interrupted.requests.length, 2)
 })

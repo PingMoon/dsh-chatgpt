@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises'
 import OpenAI from 'openai'
 import { AuthError } from './auth.mjs'
 
@@ -38,7 +37,7 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
   }
 
   async function authorized(signal, call, task = { grant: {} }) {
-    let rejected, retried = false
+    let rejected
     for (;;) {
       const token = await auth.token(signal, rejected, task)
       signal.throwIfAborted()
@@ -61,25 +60,24 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
       try { return await call(client, signal) }
       catch (error) {
         signal.throwIfAborted()
-        // Only opening the request can be retried here. Never replay a live stream.
-        const code = error.cause?.cause?.code ?? error.cause?.code
-        if (!retried && error instanceof OpenAI.APIConnectionError &&
-            ['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE'].includes(code)) {
-          retried = true
-          await delay(450, undefined, { signal })
-        } else if (error.status === 401 && !rejected) rejected = token
+        // Only credential renewal belongs here. DSH owns retries for transient opens.
+        if (error.status === 401 && !rejected) rejected = token
         else throw error
       }
     }
   }
 
-  async function models() {
-    if (catalog) return catalog
+  async function refresh() {
     const { signal } = lifetime
     loading ??= (async () => {
-      if ((await auth.status()).state !== 'connected') return []
+      const account = await auth.status()
+      signal.throwIfAborted()
+      if (account.state !== 'connected') {
+        catalog = undefined
+        return []
+      }
       const result = await authorized(signal, (client, signal) =>
-        client.get('/models', { signal, timeout: 20_000 }))
+        client.get('/models', { signal, timeout: 20_000, maxRetries: 1 }))
       signal.throwIfAborted()
       catalog = catalogOf(result)
       return catalog
@@ -88,12 +86,9 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
   }
 
   return {
-    reset, models,
+    reset, refresh,
+    async models() { return catalog ?? refresh() },
     count: () => catalog?.length ?? 0,
-    async refresh() {
-      catalog = undefined
-      return models()
-    },
     stream(body, signal, task) {
       if (!catalog?.some(m => m.id === body.model)) throw new Error('请重新选择可用模型。')
       const combined = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal
