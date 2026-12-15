@@ -116,13 +116,24 @@ function failure(error, signal, opening = false) {
     return new LlmError('已达到套餐或应用的使用上限，请在设置 → 模型 → ChatGPT 中管理用量。', 'QUOTA')
   }
   if (error?.status === 429 || error?.code === 'rate_limit_exceeded') return new LlmError('请求过于频繁，请稍后重试。', 'RATE_LIMIT')
+  const status = error?.status
+  const facts = Number.isInteger(status) && status >= 400 && status <= 599 ? { status } : undefined
+  const invalidStream = status == null && (error?.type === 'invalid_request_error' ||
+    error?.code === 'invalid_value' || error?.code === 'invalid_request_error')
+  if ([400, 413, 422].includes(status) || invalidStream) {
+    if (error.param === 'reasoning.effort') {
+      return new LlmError('ChatGPT 拒绝了当前推理等级，请在模型菜单重新选择。', 'UNSUPPORTED_REASONING_EFFORT', facts)
+    }
+    return new LlmError(status === 413 ? 'ChatGPT 请求过大，请减少附件或压缩上下文。'
+      : 'ChatGPT 拒绝了请求参数，请检查所选模型和工具配置。', 'INVALID_REQUEST', facts)
+  }
   if (opening) {
     if (error instanceof OpenAI.APIConnectionTimeoutError) return new LlmError('连接 ChatGPT 超时。', 'TIMEOUT')
     if (error instanceof OpenAI.APIConnectionError) return new LlmError('无法连接 ChatGPT。', 'TRANSPORT')
-    if (error?.status >= 500) return new LlmError('ChatGPT 服务暂时不可用。', 'SERVER')
+    if (status >= 500) return new LlmError('ChatGPT 服务暂时不可用。', 'SERVER', facts)
   }
   // SDK errors can contain headers, prompt fragments and credentials. Never attach the original cause.
-  return new LlmError('ChatGPT 请求失败，请检查连接和账号状态。', 'INVALID_RESPONSE')
+  return new LlmError('ChatGPT 未返回可用的响应。', 'INVALID_RESPONSE', facts)
 }
 
 function usageOf(usage) {

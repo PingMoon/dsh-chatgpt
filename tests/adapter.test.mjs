@@ -99,6 +99,9 @@ test('reject truncated streams, invalid calls, and redact upstream failures', as
     [[{ type: 'response.incomplete' }], 'STREAM_CLOSED'],
     [[complete([{ ...call, arguments: '{' }])], 'INVALID_TOOL_ARGUMENTS'],
     [[complete([{ ...call, namespace: 'other' }])], 'MALFORMED_RESPONSE'],
+    [[{ type: 'response.failed', response: { error: { code: 'invalid_value', param: 'reasoning.effort',
+      message: 'SECRET' } } }], 'UNSUPPORTED_REASONING_EFFORT'],
+    [[{ type: 'response.failed', response: { error: { code: 'invalid_request_error', message: 'SECRET' } } }], 'INVALID_REQUEST'],
     [[{ type: 'response.failed', response: { error: { message: 'SECRET' } } }], 'INVALID_RESPONSE'],
   ]) {
     const adapter = new ChatGPTAdapter({ allow() {}, async *stream() { yield* events } })

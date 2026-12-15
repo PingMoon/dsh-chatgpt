@@ -1,8 +1,13 @@
 import { createHmac, randomBytes } from 'node:crypto'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import OpenAI from 'openai'
 import { AuthError } from './auth.mjs'
 
 const baseURL = 'https://api.openai.com/v1'
+
+// As in DSH's pi-ai adapter, advertise only levels this protocol can send.
+// The account catalog also lists Codex modes, e.g. persistent and ultra.
+const fixedEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 // SIWC's model list uses models[].slug rather than the API-key data[].id contract.
 export function catalogOf({ models }) {
@@ -13,7 +18,7 @@ export function catalogOf({ models }) {
       const levels = m.supported_reasoning_levels ?? m.supported_reasoning_efforts
       const efforts = (Array.isArray(levels) ? levels : [])
         .map(e => typeof e === 'string' ? e : e?.effort)
-        .filter((id, i, all) => typeof id === 'string' && id && all.indexOf(id) === i)
+        .filter((id, i, all) => (id === 'off' || fixedEfforts.has(id)) && all.indexOf(id) === i)
         .map(id => ({ id, name: id === 'none' ? '关闭' : id }))
       const preferred = m.default_reasoning_level ?? m.default_reasoning_effort
       const hasDefault = efforts.some(e => e.id === preferred)
@@ -113,7 +118,10 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
     async models() { return catalog ?? refresh() },
     count: () => catalog?.length ?? 0,
     stream(body, signal, task) {
-      if (!catalog?.some(m => m.id === body.model)) throw new Error('请重新选择可用模型。')
+      if (!catalog?.some(m => m.id === body.model)) throw new LlmError('请重新选择可用模型。', 'UNKNOWN_MODEL')
+      if (body.reasoning?.effort !== undefined && !fixedEfforts.has(body.reasoning.effort)) {
+        throw new LlmError('当前接口不支持此推理等级，请在模型菜单重新选择。', 'UNSUPPORTED_REASONING_EFFORT')
+      }
       const combined = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal
       return authorized(combined, async (client, signal, routing) => {
         const options = { signal, timeout: 300_000 }

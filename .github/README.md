@@ -2,11 +2,11 @@
 
 在 **DeepSeek Harness** 中使用自己的 **ChatGPT 套餐**。通过浏览器授权后，就能在原有模型菜单选择账号可用的模型。会话、文件工具和操作审批仍由 DSH 管理。
 
-**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.3.8/dsh-chatgpt-0.3.8-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
+**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.3.9/dsh-chatgpt-0.3.9-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
 
 ![设置 → 模型中的 ChatGPT 账号卡片，使用模拟账号演示](../docs/account.png)
 
-*模拟账号演示。模型列表和推理档位以你的账号实际返回为准。*
+*模拟账号演示。推理菜单仅列出账号提供且当前接口支持的固定档位。*
 
 ## 开始使用
 
@@ -39,6 +39,10 @@
 
 **还在等浏览器？** 回到卡片点击「取消登录」，再重新开始。已在浏览器同意的授权可以在 ChatGPT 安全设置中检查。
 
+**旧会话选过 persistent 或 ultra？** 在输入框下方点模型名 → 推理等级，重选一个可用档位后再发送。DSH 会保留旧会话的选择和历史报错。升级不会自动替你重发消息或更改档位。
+
+GPT-6.3 Astra 的[固定推理等级](https://developers.openai.com/api/docs/models/gpt-6.3-astra)为 low、medium、high、xhigh、max。账号目录还可能列出其他模式。实测套餐接口拒绝将 persistent 和 ultra 作为固定等级，单独启用[持续推理](https://developers.openai.com/api/docs/guides/persistent-reasoning)所需的 clock 工具也被拒绝。插件不提供这两项。
+
 **旧会话还显示上次的报错？** 更新后完全退出并重新打开 DSH。历史错误会保留，请发送一条新消息验证。切换账号时请另开会话。
 
 **列表为空？** 确认已允许使用套餐，再点「刷新模型」。遇到授权失效请重新登录。
@@ -61,7 +65,7 @@ npm pack --ignore-scripts --pack-destination dist
 自行构建时，在已初始化的 Mac 上退出 DSH，然后在仓库根目录运行下方命令。请保留本地 tgz，DSH 会记录这个路径。发布版的双击安装器只接受匹配其内置校验值的包。
 
 ```sh
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.3.8.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.3.9.tgz"
 ```
 
 插件通过 `ctx.llm.registerAdapter` 注册提供商，在 `settings.models.footer` 复用 DSH 账号组件。登录、令牌续期和本机加密见 [auth.mjs](../src/auth.mjs) 与 [store.mjs](../src/store.mjs)。请求来源校验见 [turns.mjs](../src/turns.mjs)，模型请求和工具转换见 [provider.mjs](../src/provider.mjs) 与 [adapter.mjs](../src/adapter.mjs)。

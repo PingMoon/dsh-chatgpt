@@ -62,6 +62,50 @@ test('SIWC catalog filters invisible and non-text models, shares discovery and d
   assert.equal(requests.length, 1)
 })
 
+test('only supported fixed efforts are selectable, including after a catalog refresh', async () => {
+  const model = 'gpt-6.3-astra'
+  const fixed = ['low', 'medium', 'high', 'xhigh', 'max']
+  let levels = { supported_reasoning_levels: [...fixed, { effort: 'ultra' }, 'persistent', 'future-mode'],
+    default_reasoning_level: 'persistent' }
+  const client = setup(() => completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture',
+    () => Response.json({ models: [{ slug: model, visibility: 'list', ...levels }] }))
+  const [info] = await client.adapter.listModels()
+  assert.deepEqual(info.reasoning.efforts.map(e => e.id), fixed)
+  assert.equal(info.reasoning.defaultEffort, undefined)
+  for (const reasoningEffort of ['persistent', 'ultra', 'future-mode']) {
+    await assert.rejects(client.run({ model, reasoningEffort }), { code: 'UNSUPPORTED_REASONING_EFFORT' })
+  }
+  assert.equal(client.requests.length, 1)
+  for (const reasoningEffort of fixed) await client.run({ model, reasoningEffort })
+  assert.deepEqual(client.requests.slice(1).map(r => r.body.reasoning.effort), fixed)
+  levels = { supported_reasoning_efforts: ['persistent', 'medium', 'ultra'], default_reasoning_effort: 'medium' }
+  const [updated] = await client.provider.refresh()
+  assert.deepEqual(updated.reasoning.efforts.map(e => e.id), ['medium'])
+  assert.equal(updated.reasoning.defaultEffort, 'medium')
+  levels = { supported_reasoning_efforts: ['ultra', 'persistent'] }
+  assert.equal((await client.provider.refresh())[0].reasoning, undefined)
+})
+
+test('rejected parameters use DSH failure codes and safe HTTP status, never raw request details', async () => {
+  for (const [status, param, code] of [
+    [400, 'reasoning.effort', 'UNSUPPORTED_REASONING_EFFORT'],
+    [400, 'SECRET_PARAM', 'INVALID_REQUEST'], [413, 'input', 'INVALID_REQUEST'], [422, 'tools', 'INVALID_REQUEST'],
+  ]) {
+    const client = setup(() => Response.json({ error: {
+      type: 'invalid_request_error', code: 'invalid_value', param, message: 'SECRET_BODY',
+    } }, { status, headers: { 'x-request-id': 'SECRET_HEADER' } }))
+    await client.adapter.listModels()
+    await assert.rejects(client.run({ reasoningEffort: 'high' }), e => {
+      assert.equal(e.code, code)
+      assert.equal(e.failure.status, status)
+      assert.doesNotMatch(JSON.stringify(e.failure), /SECRET|检查连接和账号/)
+      assert.equal(e.cause, undefined)
+      return true
+    })
+    assert.equal(client.requests.length, 2)
+  }
+})
+
 test('SDK requests use only the SIWC grant, even with ambient OpenAI credentials and headers', async t => {
   const original = process.env
   t.after(() => { process.env = original })

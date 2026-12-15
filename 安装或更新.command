@@ -5,8 +5,8 @@ umask 077
 
 fail() { print -u2 -r -- "安装未完成。$1"; exit 1; }
 
-version=0.3.8
-expected='41b66da4cb7e467243fe60d88ce5777f7ff95bd447777fafbaff7a453a612624'
+version=0.3.9
+expected='674a726eba82a9a1375cef0d6301fed92a33d7eb05c69f3c399a4b679581ef1e'
 name="dsh-chatgpt-$version.tgz"
 archive="${0:A:h}/$name"
 [[ -f "$archive" ]] || archive="${0:A:h}/dist/$name"
