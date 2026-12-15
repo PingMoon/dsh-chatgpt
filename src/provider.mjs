@@ -119,10 +119,12 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
             ? { ...options, headers: { 'session-id': cacheKey } } : options)
         } catch (error) {
           signal.throwIfAborted()
-          const field = error.param || error.message
           if (error.status !== 400) throw error
+          const field = error.param || error.message
+          const rejectedMarker = error.param === 'input' &&
+            /\b(?:unsupported|unknown|unrecognized) (?:parameter|field)\b[^\n]*\bprompt_cache_breakpoint\b/i.test(error.message)
           if (cacheKey && /\b(prompt_cache_key|session-id)\b/.test(field)) useSessionKey = false
-          else if (mark && /\bprompt_cache_breakpoint\b/.test(field)) useBreakpoint = false
+          else if (mark && (rejectedMarker || /\bprompt_cache_breakpoint\b/.test(field))) useBreakpoint = false
           else throw error
           return client.responses.create(body, options)
         }

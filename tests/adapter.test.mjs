@@ -261,3 +261,16 @@ test('a completed silent child wait is distinct from a missing item or an empty 
   assert.equal(waiting.finish.kind, 'stop')
   assert.equal(waiting.blocks()[0].text, '')
 })
+
+test('format system sections with the same paragraph boundaries as both native DSH adapters', async () => {
+  const sections = [text('First. '), text('  '), text('~~~ts\nconst a = 1\n~~~'), text('## Second')]
+  const system = { ...createSystemMessage(''), content: sections }
+  const user = { role: 'user', content: [text(' do '), text(' not trim ')] }
+  const result = { role: 'tool', toolCallId: 'x', content: [text('  '), text('raw\n')] }
+  const updated = { role: 'developer', content: [text('Notice.'), text('Policy.')] }
+  const input = await sentInput([system, user, result, updated])
+  assert.equal(input[0].content, 'First.\n\n~~~ts\nconst a = 1\n~~~\n\n## Second')
+  assert.equal(input[1].content, ' do  not trim ')
+  assert.equal(input[2].output, '  raw\n')
+  assert.equal(input[3].content, 'Notice.\n\nPolicy.')
+})

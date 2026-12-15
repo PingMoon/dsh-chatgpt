@@ -6,7 +6,7 @@ import { projectSdk } from './ptc.mjs'
 import {
   LlmAdapter, LlmError, offloadedImageText, projectOffloadedImages, requestImageHandleText, resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm'
-import { requestImageBudgetFailure, uniqueRequestImageRefs } from '@deepseek-ai/dsh-llm/message'
+import { extractTextContent, requestImageBudgetFailure, uniqueRequestImageRefs } from '@deepseek-ai/dsh-llm/message'
 
 const PROVIDER = 'liu-chatgpt'
 const NAMESPACE = 'dsh'
@@ -54,7 +54,9 @@ function history({ messages, system, model }, images, access) {
       continue
     }
     if (role !== 'assistant') {
-      const text = content.filter(b => b.type === 'text').map(b => b.text).join('')
+      const text = role === 'system' || role === 'developer'
+        ? extractTextContent(content, { separator: '\n\n', trim: true })
+        : extractTextContent(content)
       if (role === 'tool') {
         input.push({ type: 'function_call_output', call_id: toolCallId, output: isError ? 'Error: ' + text : text })
       } else if (text) {
@@ -105,6 +107,9 @@ function failure(error, signal, opening = false) {
   if (error instanceof LlmError) return error
   if (error instanceof AuthError) return new LlmError(error.message, 'AUTH')
   if (error?.code === 'context_length_exceeded') return new LlmError('会话超过模型上下文长度，请压缩后重试。', 'CONTEXT_WINDOW_EXCEEDED')
+  if (error?.code === 'subscription_sharing_unsupported_capability') {
+    return new LlmError('ChatGPT 套餐接口不支持本次请求的选项，请检查模型和工具配置。', 'INVALID_REQUEST')
+  }
   if (error?.status === 401) return new LlmError('请重新登录 ChatGPT。', 'AUTH')
   if (error?.status === 403) return new LlmError('当前账号无权使用该服务。', 'AUTH')
   if (error?.code === 'subscription_sharing_usage_limit_exceeded' || error?.code === 'insufficient_quota') {

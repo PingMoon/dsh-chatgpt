@@ -237,3 +237,36 @@ test('only transient opening failures reach the DSH retry policy, never a partia
   await assert.rejects(interrupted.run(), err => !interrupted.adapter.providerRetryPolicy().retryableCodes.includes(err.code))
   assert.equal(interrupted.requests.length, 2)
 })
+
+test('unsupported SIWC input is a request error, with no leaked details or retry', async () => {
+  const error = { code: 'subscription_sharing_unsupported_capability', param: 'tools[0]', message: 'SECRET' }
+  for (const response of [
+    () => Response.json({ error }, { status: 400 }),
+    () => new Response('event: response.failed\ndata: ' + JSON.stringify({
+      type: 'response.failed', response: { status: 'failed', error },
+    }) + '\n\n', { headers: { 'content-type': 'text/event-stream' } }),
+  ]) {
+    const client = setup(response)
+    await client.adapter.listModels()
+    await assert.rejects(client.run(), e => e.code === 'INVALID_REQUEST' && !e.message.includes('SECRET'))
+    assert.equal(client.requests.length, 2)
+  }
+})
+
+test('a rejected breakpoint named in the error message still falls back with a generic input parameter', async () => {
+  const model = 'gpt-6.3-astra', system = 'Long context. '.repeat(500)
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
+  const client = setup(({body}) => Array.isArray(body.input[0].content)
+    ? Response.json({ error: { param: 'input', message: 'Unsupported parameter: prompt_cache_breakpoint' } }, { status: 400 })
+    : completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  await client.adapter.listModels()
+  await client.run({ model, system })
+  assert.equal(client.requests.length, 3)
+  assert.equal(client.requests[2].body.input[0].content, system)
+
+  const invalid = setup(() => Response.json({ error: { param: 'input',
+    message: 'Malformed input near prompt_cache_breakpoint' } }, { status: 400 }), 'fixture', discover)
+  await invalid.adapter.listModels()
+  await assert.rejects(invalid.run({ model, system }))
+  assert.equal(invalid.requests.length, 2)
+})
