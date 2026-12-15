@@ -2,7 +2,7 @@
 
 在 **DeepSeek Harness** 中使用自己的 **ChatGPT 套餐**。通过浏览器授权后，就能在原有模型菜单选择账号可用的模型。会话、文件工具和操作审批仍由 DSH 管理。
 
-**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.3.6/dsh-chatgpt-0.3.6-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
+**[下载 macOS 安装包](https://github.com/PingMoon/dsh-chatgpt/releases/download/v0.3.7/dsh-chatgpt-0.3.7-mac.zip)**　·　[版本与校验值](https://github.com/PingMoon/dsh-chatgpt/releases/latest)　·　[数据说明](../PRIVACY.md)　·　[反馈问题](https://github.com/PingMoon/dsh-chatgpt/issues)
 
 ![设置 → 模型中的 ChatGPT 账号卡片，使用模拟账号演示](../docs/account.png)
 
@@ -29,6 +29,7 @@
 
 ## 用量与隐私
 
+- GPT-6.3 Astra 在同一登录和本机工作目录下，可以复用相同指令和工具的输入缓存。每个主会话独立发送自己的历史。首次请求、配置变化或缓存过期时，命中量可能为零。
 - 自动审核、生成摘要和子 Agent 都可能产生额外模型请求。关闭独立后台任务不会关闭当前对话所需的这些调用。
 - 使用时会向 OpenAI 发送会话上下文、图片、工具定义和结果，可能包含文件内容。请求消耗所选账号的套餐或点数。可通过「管理用量」打开 [ChatGPT 用量设置](https://chatgpt.com/settings/usage)。
 - 凭据加密存储在本机，密钥由 macOS 钥匙串保存。插件与宿主共享进程，请仅安装信任的插件。详见[数据说明](../PRIVACY.md)。
@@ -59,7 +60,7 @@ npm pack --ignore-scripts --pack-destination dist
 自行构建时，在已初始化的 Mac 上退出 DSH，然后在仓库根目录运行下方命令。请保留本地 tgz，DSH 会记录这个路径。发布版的双击安装器只接受匹配其内置校验值的包。
 
 ```sh
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.3.6.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add --ignore-scripts "$PWD/dist/dsh-chatgpt-0.3.7.tgz"
 ```
 
 插件通过 `ctx.llm.registerAdapter` 注册提供商，在 `settings.models.footer` 复用 DSH 账号组件。登录、令牌续期和本机加密见 [auth.mjs](../src/auth.mjs) 与 [store.mjs](../src/store.mjs)。请求来源校验见 [turns.mjs](../src/turns.mjs)，模型请求和工具转换见 [provider.mjs](../src/provider.mjs) 与 [adapter.mjs](../src/adapter.mjs)。

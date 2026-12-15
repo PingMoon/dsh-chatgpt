@@ -4,16 +4,17 @@ import { createTurnGuard } from '../src/index.mjs'
 
 const owner = { kind: 'user', rpcId: 'local' }
 const message = source => ({ role: 'user', source })
-function host() {
+function host(workingDirectory) {
   const sessions = new Map(), events = {}
-  const allow = createTurnGuard({ sessions, on(event, cb) { events[event] = cb } })
+  const allow = createTurnGuard({ sessions, on(event, cb) { events[event] = cb },
+    get: key => key === 'workingDirectory' ? workingDirectory : undefined })
   function open(id, parentSession, origin = 'subagent') {
     const session = { id, header: parentSession ? { parentSession, origin } : {} }
     sessions.set(id, session)
     let signal
     const agent = { session }
     return {
-      id,
+      id, header: session.header,
       step(step, ...messages) {
         if (step === 1) signal = new AbortController().signal
         events['agent/pre-step']({ agent, signal, step, messages }, () => {})
@@ -154,6 +155,54 @@ test('cache keys follow live sessions, not shared grants, auxiliary requests or 
   h.allow.reset()
   p.step(1, message(owner))
   assert.notEqual(p.send().cacheKey, first.cacheKey)
+})
+
+test('only a local unseeded root can group requests by workspace', () => {
+  let cwd = '/workspace', remote
+  const h = host({ get: () => cwd, host: () => remote }), root = h.open('root')
+  // A new live root omits delegationDepth. Persistence writes the default 0.
+  const header = { cwd: '/workspace', isSeeded: false }
+  Object.assign(root.header, header)
+  root.step(1, message(owner))
+  assert.equal(root.send().cacheWorkspace, header.cwd)
+  root.header.delegationDepth = 0
+  assert.equal(root.send().cacheWorkspace, header.cwd)
+  cwd = '/moved'
+  assert.equal(root.send().cacheWorkspace, undefined)
+  cwd = header.cwd
+  remote = { id: 'remote', cwd }
+  assert.equal(root.send().cacheWorkspace, undefined)
+  remote = undefined
+  assert.equal(root.send('session-title').cacheWorkspace, undefined)
+  for (const changes of [{ isSeeded: true }, { origin: 'side', parentSession: 'root' },
+    { delegationDepth: 1 }, { parentSession: 'root' }, { cwd: '' }]) {
+    const other = h.open('other')
+    Object.assign(other.header, header, changes)
+    other.step(1, message(owner))
+    assert.equal(other.send().cacheWorkspace, undefined)
+  }
+  const child = h.open('child', 'root')
+  Object.assign(child.header, header)
+  child.step(1, message({ kind: 'agent-message', senderSessionId: root.id, form: 'relay' }))
+  assert.equal(child.send().cacheWorkspace, undefined)
+  root.event('turn/end')
+  const scheduled = message({ kind: 'schedule' })
+  root.event('agent/inbox/spliced', { target: 'next-turn', inserted: [scheduled] })
+  root.claim(1, [], scheduled)
+  assert.equal(root.send().cacheWorkspace, undefined)
+})
+
+test('an unavailable workspace projection keeps the same private session usable', () => {
+  for (const service of [undefined, {}, { get: () => '/workspace', host() { throw new Error('detached') } }]) {
+    const root = host(service).open('root')
+    Object.assign(root.header, { cwd: '/workspace', isSeeded: false })
+    root.step(1, message(owner))
+    const first = root.send()
+    assert.equal(first.cacheWorkspace, undefined)
+    assert.ok(first.cacheKey)
+    root.step(2)
+    assert.equal(root.send().cacheKey, first.cacheKey)
+  }
 })
 
 test('child requests and settlement are limited to an authenticated parent tree', () => {

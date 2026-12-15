@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto'
 import OpenAI from 'openai'
 import { AuthError } from './auth.mjs'
 
@@ -26,14 +27,29 @@ export function catalogOf({ models }) {
     })
 }
 
+// Bind accounting to this login, workspace and exact static prefix. The first
+// non-developer message and everything after it are excluded from the key.
+function prefixKey(body, task, salt) {
+  const identity = task.grant?.identity
+  if (!salt || !identity || !task.cacheWorkspace || body.input[0]?.role !== 'developer') return task.cacheKey
+  const scope = [identity, task.cacheWorkspace, body.model, body.reasoning, body.tools]
+  for (const item of body.input) {
+    if (item.role !== 'developer') break
+    scope.push(item)
+  }
+  return createHmac('sha256', salt).update(JSON.stringify(scope)).digest('hex')
+}
+
 export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
   let lifetime = new AbortController()
+  let salt = randomBytes(32)
   let useSessionKey = true
   let catalog, loading
 
   function reset() {
     lifetime.abort(new AuthError('ChatGPT 登录状态已改变，请检查登录后重新发起任务。'))
     lifetime = new AbortController()
+    salt = randomBytes(32)
     useSessionKey = true
     loading = catalog = undefined
   }
@@ -44,6 +60,8 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
       const token = await auth.token(signal, rejected, task)
       signal.throwIfAborted()
       if (!token) throw new Error('需要 ChatGPT 登录。')
+      // Scoped to one authorized attempt, including its pre-stream fallback.
+      const routing = {}
       const client = new OpenAI({
         baseURL, apiKey: token, project: null, organization: null, adminAPIKey: null,
         defaultHeaders: headers, maxRetries: 0, logLevel: 'off',
@@ -54,15 +72,13 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
             throw new Error('不允许的请求目标。')
           }
           const accept = target.endsWith('/responses') ? 'text/event-stream' : 'application/json'
-          const session = task.cacheKey && target.endsWith('/responses') &&
-            new Headers(init.headers).get('session-id') === task.cacheKey
           return fetcher(url, { ...init, redirect: 'error', headers: new Headers({
             ...headers, authorization: 'Bearer ' + token, 'content-type': 'application/json', accept,
-            ...(session && { 'session-id': task.cacheKey }),
+            ...(target.endsWith('/responses') && routing.headers),
           }) })
         },
       })
-      try { return await call(client, signal) }
+      try { return await call(client, signal, routing) }
       catch (error) {
         signal.throwIfAborted()
         // Only credential renewal belongs here. DSH owns retries for transient opens.
@@ -97,20 +113,29 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
     stream(body, signal, task) {
       if (!catalog?.some(m => m.id === body.model)) throw new Error('请重新选择可用模型。')
       const combined = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal
-      return authorized(combined, async (client, signal) => {
+      return authorized(combined, async (client, signal, routing) => {
         const options = { signal, timeout: 300_000 }
-        const cacheKey = body.model === 'gpt-6.3-astra' && useSessionKey && task?.cacheKey
-        if (!cacheKey) return client.responses.create(body, options)
-        // SIWC can reject explicit breakpoints. Use implicit caching and keep
-        // the same opaque session key from the first successful step onward.
+        if (body.model !== 'gpt-6.3-astra' || !useSessionKey || !task?.cacheKey) return client.responses.create(body, options)
+        // ChatGPT uses session-id for cache routing. Each root keeps a private
+        // thread-id, and the adapter supplies only that thread's own history.
+        const send = key => {
+          routing.headers = { 'session-id': key, ...(key !== task.cacheKey && { 'thread-id': task.cacheKey }) }
+          return client.responses.create({ ...body, prompt_cache_key: key }, options)
+        }
+        const key = prefixKey(body, task, salt)
         try {
-          return await client.responses.create({ ...body, prompt_cache_key: cacheKey },
-            { ...options, headers: { 'session-id': cacheKey } })
+          return await send(key)
         } catch (error) {
           signal.throwIfAborted()
           if (error.status !== 400) throw error
-          if (!/\b(prompt_cache_key|session-id)\b/.test(error.param || error.message)) throw error
+          const field = error.param || error.message
+          if (key !== task.cacheKey && /\bthread-id\b/.test(field)) {
+            salt = undefined
+            return send(task.cacheKey)
+          }
+          if (!/\b(prompt_cache_key|session-id)\b/.test(field)) throw error
           useSessionKey = false
+          routing.headers = undefined
           return client.responses.create(body, options)
         }
       }, task)

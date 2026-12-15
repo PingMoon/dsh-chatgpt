@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 
 const wakeups = new Set(['schedule', 'goal', 'session-auto-resume', 'tool-jobs'])
@@ -142,6 +143,21 @@ export function createTurnGuard(ctx) {
     return next()
   }, { prepend: true })
 
+  function cacheWorkspace(session) {
+    const { cwd, origin, parentSession, isSeeded, delegationDepth = 0 } = session.header
+    if (origin || parentSession || isSeeded !== false || delegationDepth !== 0 ||
+        typeof cwd !== 'string' || !isAbsolute(cwd)) return
+    // The header keeps the original directory, even after a host or directory change.
+    try {
+      const directory = ctx.get?.('workingDirectory')
+      if (typeof directory?.host === 'function' && directory.get?.(session) === cwd &&
+          directory.host(session) === undefined) return cwd
+    } catch {
+      // A detached workspace projection must not block a normal session request.
+      return undefined
+    }
+  }
+
   function allow({ purpose, sessionId, signal }) {
     const session = lookup(sessionId)
     const s = sessions.get(session)
@@ -149,9 +165,12 @@ export function createTurnGuard(ctx) {
       if (purpose === 'compaction' && s.compacting) return s.compacting
       if (s.signal && !s.signal.aborted && s.task) {
         if (!purpose && (s.signal === signal || ctx.get?.('agents')?.currentInitiator() === s.agent)) {
-          // Children may share the grant, but each live DSH session has its own prefix.
+          // Keep session identity private even when two root sessions share a cache key.
           s.cacheKey ??= randomUUID()
-          return { ...s.task, waiting: Boolean(s.children?.size), cacheKey: s.cacheKey }
+          return {
+            ...s.task, waiting: Boolean(s.children?.size), cacheKey: s.cacheKey,
+            cacheWorkspace: s.task.background ? undefined : cacheWorkspace(session),
+          }
         }
         if (['auto-review', 'session-title', 'timeline-report'].includes(purpose)) return s.task
       }

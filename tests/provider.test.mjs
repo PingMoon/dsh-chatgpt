@@ -154,6 +154,77 @@ test('only related Astra streams carry the opaque key, including retries, withou
   }
 })
 
+test('parallel Astra threads reuse only matching cache routes and keep their own inputs', async () => {
+  const model = 'gpt-6.3-astra'
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
+  const client = setup(() => completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  await client.adapter.listModels()
+  const opts = { model, reasoningEffort: 'high', system: 'Stable developer text. '.repeat(250) }
+  const task = { cacheWorkspace: '/workspace', grant: { identity: 'login-one' } }
+  client.adapter.provider.allow = ({ sessionId }) => ({ ...task, cacheKey: sessionId })
+  const send = (sessionId, options) => client.run({ ...opts, sessionId,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Private ' + sessionId }] }], ...options })
+  await Promise.all([send('a'), send('b')])
+  const requests = client.requests.slice(1)
+  const route = requests[0].body.prompt_cache_key
+  assert.match(route, /^[0-9a-f]{64}$/)
+  assert.deepEqual(requests.map(r => r.headers.get('thread-id')).sort(), ['a', 'b'])
+  for (const { headers, body } of requests) {
+    assert.equal(headers.get('session-id'), route)
+    assert.equal(body.prompt_cache_key, route)
+    assert.deepEqual(body.input, [{ role: 'developer', content: opts.system },
+      { role: 'user', content: 'Private ' + headers.get('thread-id') }])
+    assert.equal(body.store, false)
+    assert.ok(!('previous_response_id' in body || 'conversation' in body))
+  }
+  for (const [options, override] of [
+    [{}, { cacheWorkspace: '/elsewhere' }], [{}, { grant: { identity: 'login-two' } }],
+    [{ system: opts.system + 'changed' }], [{ reasoningEffort: 'medium' }],
+    [{ tools: [{ name: 'read', description: 'Read', parameters: { type: 'object' } }] }],
+  ]) {
+    client.adapter.provider.allow = () => ({ ...task, cacheKey: 'a', ...override })
+    await send('a', options)
+    const fresh = client.requests.at(-1)
+    assert.notEqual(fresh.body.prompt_cache_key, route)
+    assert.equal(fresh.headers.get('thread-id'), 'a')
+  }
+  for (const override of [{ grant: {} }, { cacheWorkspace: undefined }]) {
+    client.adapter.provider.allow = () => ({ ...task, cacheKey: 'a', ...override })
+    await send('a')
+    assert.equal(client.requests.at(-1).body.prompt_cache_key, 'a')
+    assert.equal(client.requests.at(-1).headers.has('thread-id'), false)
+  }
+  client.adapter.provider.allow = () => ({ ...task, cacheKey: 'a' })
+  await send('a', { system: '' })
+  assert.equal(client.requests.at(-1).body.prompt_cache_key, 'a')
+  client.provider.reset()
+  await client.adapter.listModels()
+  await send('a')
+  assert.notEqual(client.requests.at(-1).body.prompt_cache_key, route)
+})
+
+test('a rejected thread header restores per-session caching without replaying ordinary errors', async () => {
+  const model = 'gpt-6.3-astra', system = 'Stable instructions'
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
+  const client = setup(({ headers }) => headers.has('thread-id')
+    ? Response.json({ error: { param: 'thread-id', message: 'unsupported' } }, { status: 400 })
+    : completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  await client.adapter.listModels()
+  client.adapter.provider.allow = ({ sessionId }) => ({
+    cacheKey: sessionId, cacheWorkspace: '/workspace', grant: { identity: 'login' },
+  })
+  await client.run({ model, system, sessionId: 'a' })
+  await client.run({ model, system, sessionId: 'b' })
+  const [, first, retry, next] = client.requests
+  assert.equal(client.requests.length, 4)
+  assert.equal(first.headers.get('thread-id'), 'a')
+  for (const [request, key] of [[retry, 'a'], [next, 'b']]) {
+    assert.equal(request.headers.has('thread-id'), false)
+    assert.equal(request.headers.get('session-id'), key)
+    assert.deepEqual(request.body, { ...first.body, prompt_cache_key: key })
+  }
+})
+
 test('unsupported cache key retries once without optional hints, but ordinary 400s are never replayed', async () => {
   const model = 'gpt-6.3-astra', cacheKey = '5d84efbb-b095-4e0b-a016-7a663ebb943d'
   const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
