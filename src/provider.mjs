@@ -28,14 +28,12 @@ export function catalogOf({ models }) {
 
 export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
   let lifetime = new AbortController()
-  let useBreakpoint = true
   let useSessionKey = true
   let catalog, loading
 
   function reset() {
     lifetime.abort(new AuthError('ChatGPT 登录状态已改变，请检查登录后重新发起任务。'))
     lifetime = new AbortController()
-    useBreakpoint = true
     useSessionKey = true
     loading = catalog = undefined
   }
@@ -101,31 +99,18 @@ export function createProvider({ auth, headers, fetcher = globalThis.fetch }) {
       const combined = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal
       return authorized(combined, async (client, signal) => {
         const options = { signal, timeout: 300_000 }
-        if (body.model !== 'gpt-6.3-astra') return client.responses.create(body, options)
-        const [first, ...rest] = body.input
-        const cacheKey = useSessionKey && task?.cacheKey
-        const mark = useBreakpoint && first?.role === 'developer' &&
-          typeof first.content === 'string' && first.content.length >= 4096
-        if (!cacheKey && !mark) return client.responses.create(body, options)
-        // Match DSH's OpenAI session affinity without sending the local session ID.
-        const hinted = { ...body }
-        if (cacheKey) hinted.prompt_cache_key = cacheKey
-        if (mark) {
-          const content = [{ type: 'input_text', text: first.content, prompt_cache_breakpoint: { mode: 'explicit' } }]
-          hinted.input = [{ ...first, content }, ...rest]
-        }
+        const cacheKey = body.model === 'gpt-6.3-astra' && useSessionKey && task?.cacheKey
+        if (!cacheKey) return client.responses.create(body, options)
+        // SIWC can reject explicit breakpoints. Use implicit caching and keep
+        // the same opaque session key from the first successful step onward.
         try {
-          return await client.responses.create(hinted, cacheKey
-            ? { ...options, headers: { 'session-id': cacheKey } } : options)
+          return await client.responses.create({ ...body, prompt_cache_key: cacheKey },
+            { ...options, headers: { 'session-id': cacheKey } })
         } catch (error) {
           signal.throwIfAborted()
           if (error.status !== 400) throw error
-          const field = error.param || error.message
-          const rejectedMarker = error.param === 'input' &&
-            /\b(?:unsupported|unknown|unrecognized) (?:parameter|field)\b[^\n]*\bprompt_cache_breakpoint\b/i.test(error.message)
-          if (cacheKey && /\b(prompt_cache_key|session-id)\b/.test(field)) useSessionKey = false
-          else if (mark && (rejectedMarker || /\bprompt_cache_breakpoint\b/.test(field))) useBreakpoint = false
-          else throw error
+          if (!/\b(prompt_cache_key|session-id)\b/.test(error.param || error.message)) throw error
+          useSessionKey = false
           return client.responses.create(body, options)
         }
       }, task)

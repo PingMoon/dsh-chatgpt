@@ -118,7 +118,7 @@ test('a DSH cancellation reaches the pending SDK request without retry', { timeo
   assert.equal(requests[1].signal.aborted, true)
 })
 
-test('Astra can reuse a long instruction prefix with implicit caching still enabled', async () => {
+test('long Astra instructions use the unmodified input and default implicit caching', async () => {
   const model = 'gpt-6.3-astra'
   const system = 'Stable context. '.repeat(650)
   const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
@@ -126,9 +126,7 @@ test('Astra can reuse a long instruction prefix with implicit caching still enab
   await client.adapter.listModels()
   await client.run({ model, system })
   const body = client.requests[1].body
-  assert.deepEqual(body.input[0], { role: 'developer', content: [
-    { type: 'input_text', text: system, prompt_cache_breakpoint: { mode: 'explicit' } },
-  ] })
+  assert.deepEqual(body.input[0], { role: 'developer', content: system })
   assert.deepEqual(body.input[1], { role: 'user', content: 'Read' })
   assert.ok(!body.prompt_cache_options && !body.prompt_cache_retention && !body.prompt_cache_key && !body.store)
 })
@@ -179,22 +177,44 @@ test('unsupported cache key retries once without optional hints, but ordinary 40
       assert.equal(body.store, false)
     }
     assert.equal(client.requests[2].body.input[0].content, options.system)
+    client.provider.reset()
+    await client.adapter.listModels()
+    await client.run(options)
+    assert.equal(client.requests.length, 7)
+    assert.equal(client.requests[5].body.prompt_cache_key, cacheKey)
+    assert.equal(client.requests[5].headers.get('session-id'), cacheKey)
+    assert.equal(client.requests[6].body.prompt_cache_key, undefined)
   }
 })
 
-test('a rejected cache marker falls back once before streaming, without dropping any messages', async () => {
+test('the first two Astra steps keep the same session key even on routes rejecting explicit breakpoints', async () => {
   const model = 'gpt-6.3-astra', system = 'Long instruction. '.repeat(650)
+  const cacheKey = '78b0bde2-976a-4d9b-a796-0b7fc280cc6e'
   const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
-  const client = setup(({body}) => Array.isArray(body.input[0].content)
-    ? Response.json({ error: { param: 'input[0].content[0].prompt_cache_breakpoint', message: 'unsupported' } }, { status: 400 })
-    : completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  const tools = [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }]
+  const client = setup(({ body }) => {
+    if (body.input[0].content[0]?.prompt_cache_breakpoint) {
+      return Response.json({ error: { param: 'input[0].content[0].prompt_cache_breakpoint' } }, { status: 400 })
+    }
+    return body.input.length === 2
+      ? completed({ type: 'function_call', namespace: 'dsh', name: 'read', id: 'fc_1', call_id: 'call_1', arguments: '{}' })
+      : completed({ type: 'message', content: [{ text: 'OK' }] })
+  }, 'fixture', discover)
   await client.adapter.listModels()
-  await client.run({ model, system })
-  await client.run({ model, system })
-  assert.equal(client.requests.length, 4)
-  for (const { body } of client.requests.slice(2)) {
-    assert.deepEqual(body.input, [{ role: 'developer', content: system }, { role: 'user', content: 'Read' }])
+  client.adapter.provider.allow = () => ({ cacheKey })
+  const reply = await client.run({ model, system, tools })
+  const assistant = reply.message({ ...route, model, replayState: reply.replayState })
+  const result = createToolResultMessage({ callId: 'call_1', content: [{ type: 'text', text: 'file' }], isError: false })
+  await client.run({ model, system, tools, messages: [user, assistant, result] })
+  assert.equal(client.requests.length, 3)
+  const [, first, second] = client.requests
+  for (const { headers, body } of [first, second]) {
+    assert.equal(headers.get('session-id'), cacheKey)
+    assert.equal(body.prompt_cache_key, cacheKey)
+    assert.equal(body.input[0].content, system)
   }
+  assert.deepEqual(second.body.input.slice(0, -2), first.body.input)
+  assert.equal(second.body.input.at(-1).call_id, 'call_1')
 })
 
 test('catalog refresh keeps the last good selection available until a new catalog replaces it', async () => {
@@ -253,20 +273,13 @@ test('unsupported SIWC input is a request error, with no leaked details or retry
   }
 })
 
-test('a rejected breakpoint named in the error message still falls back with a generic input parameter', async () => {
+test('generic input errors mentioning cache settings never replay a request', async () => {
   const model = 'gpt-6.3-astra', system = 'Long context. '.repeat(500)
   const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
-  const client = setup(({body}) => Array.isArray(body.input[0].content)
-    ? Response.json({ error: { param: 'input', message: 'Unsupported parameter: prompt_cache_breakpoint' } }, { status: 400 })
-    : completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
-  await client.adapter.listModels()
-  await client.run({ model, system })
-  assert.equal(client.requests.length, 3)
-  assert.equal(client.requests[2].body.input[0].content, system)
-
   const invalid = setup(() => Response.json({ error: { param: 'input',
-    message: 'Malformed input near prompt_cache_breakpoint' } }, { status: 400 }), 'fixture', discover)
+    message: 'Malformed input near prompt_cache_key and prompt_cache_breakpoint' } }, { status: 400 }), 'fixture', discover)
   await invalid.adapter.listModels()
+  invalid.adapter.provider.allow = () => ({ cacheKey: 'fixture-key' })
   await assert.rejects(invalid.run({ model, system }))
   assert.equal(invalid.requests.length, 2)
 })
