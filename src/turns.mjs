@@ -158,19 +158,25 @@ export function createTurnGuard(ctx) {
     }
   }
 
-  function allow({ purpose, sessionId, signal }) {
+  function cacheHints(session, s, task) {
+    return { cacheKey: s.cacheKey, cacheWorkspace: task.background ? undefined : cacheWorkspace(session) }
+  }
+
+  function allow({ purpose, sessionId, signal, provider, model }) {
     const session = lookup(sessionId)
     const s = sessions.get(session)
     if (signal && session?.header && s && (session.header.origin !== 'side' || session.header.parentSession)) {
-      if (purpose === 'compaction' && s.compacting) return s.compacting
+      if (purpose === 'compaction' && s.compacting) {
+        // DSH replays the routed prefix, but the summary may use a different default effort.
+        const config = s.cacheKey && session.requestHeader?.()?.config
+        if (!config || config.provider !== provider || config.model !== model) return s.compacting
+        return { ...s.compacting, ...cacheHints(session, s, s.compacting), cacheEffort: config.reasoningEffort }
+      }
       if (s.signal && !s.signal.aborted && s.task) {
         if (!purpose && (s.signal === signal || ctx.get?.('agents')?.currentInitiator() === s.agent)) {
           // Keep session identity private even when two root sessions share a cache key.
           s.cacheKey ??= randomUUID()
-          return {
-            ...s.task, waiting: Boolean(s.children?.size), cacheKey: s.cacheKey,
-            cacheWorkspace: s.task.background ? undefined : cacheWorkspace(session),
-          }
+          return { ...s.task, waiting: Boolean(s.children?.size), ...cacheHints(session, s, s.task) }
         }
         if (['auto-review', 'session-title', 'timeline-report'].includes(purpose)) return s.task
       }

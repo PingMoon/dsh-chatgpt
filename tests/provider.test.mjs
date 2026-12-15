@@ -3,6 +3,7 @@ import test from 'node:test'
 import { attributionHeaders, BlockAssembler, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { ChatGPTAdapter } from '../src/adapter.mjs'
 import { createProvider } from '../src/provider.mjs'
+import { createTurnGuard } from '../src/turns.mjs'
 
 const route = { provider: 'liu-chatgpt', model: 'test-text' }
 const catalog = { models: [
@@ -201,6 +202,62 @@ test('parallel Astra threads reuse only matching cache routes and keep their own
   await client.adapter.listModels()
   await send('a')
   assert.notEqual(client.requests.at(-1).body.prompt_cache_key, route)
+})
+
+test('manual and automatic summaries use the active Astra route but keep their own effort and input', async () => {
+  const model = 'gpt-6.3-astra', config = { provider: route.provider, model, reasoningEffort: 'high' }
+  const discover = () => Response.json({ models: [{ slug: model, visibility: 'list' }] })
+  const client = setup(() => completed({ type: 'message', content: [{ text: 'OK' }] }), 'fixture', discover)
+  const events = {}, sessions = new Map()
+  const directory = { get: () => '/work', host: () => undefined }
+  const allow = createTurnGuard({ sessions, on(key, f) { events[key] = f },
+    get: key => key === 'workingDirectory' ? directory : undefined })
+  client.adapter.provider.allow = options => {
+    const task = allow(options)
+    task.grant.identity = 'test-login'
+    return task
+  }
+  await client.adapter.listModels()
+  const threads = new Set(), groups = new Set()
+  for (const id of ['manual', 'automatic']) {
+    const session = { id, header: { cwd: '/work', isSeeded: false }, requestHeader: () => ({ config }) }
+    sessions.set(id, session)
+    const event = (type, data = {}) => events['session/event'](session, { type, data })
+    const message = { ...user, source: { kind: 'user', rpcId: id }, content: [{ type: 'text', text: id }] }
+    const signal = new AbortController().signal
+    events['agent/pre-step']({ agent: { session }, messages: [message], signal, step: 1 }, () => {})
+    const options = { ...config, system: 'Stable instructions', sessionId: id, messages: [message], signal }
+    await client.run(options)
+    const main = client.requests.at(-1)
+    if (id === 'manual') {
+      event('turn/end')
+      event('command/run', { name: 'compact', source: message.source, commandId: id })
+    }
+    event('compaction/start', id === 'manual' ? { sourceCommandId: id } : {})
+    const summary = { ...options, purpose: 'compaction', signal: new AbortController().signal,
+      reasoningEffort: 'medium', messages: [message, user] }
+    await client.run(summary)
+    const request = client.requests.at(-1)
+    assert.match(request.body.prompt_cache_key, /^[0-9a-f]{64}$/)
+    assert.deepEqual(request.body, { ...main.body, reasoning: { effort: 'medium' },
+      input: [...main.body.input, { role: 'user', content: 'Read' }] })
+    for (const name of ['session-id', 'thread-id']) assert.equal(request.headers.get(name), main.headers.get(name))
+    groups.add(request.body.prompt_cache_key)
+    threads.add(request.headers.get('thread-id'))
+    directory.host = () => ({ id: 'remote' })
+    await client.run(summary)
+    const detached = client.requests.at(-1)
+    assert.equal(detached.body.prompt_cache_key, main.headers.get('thread-id'))
+    assert.equal(detached.headers.has('thread-id'), false)
+    directory.host = () => undefined
+    session.requestHeader = () => ({ config: { ...config, provider: 'different' } })
+    await client.run(summary)
+    assert.equal(client.requests.at(-1).body.prompt_cache_key, undefined)
+    event('compaction/end')
+    await assert.rejects(client.run(summary), { code: 'UNSUPPORTED_OPTION' })
+  }
+  assert.equal(threads.size, 2)
+  assert.equal(groups.size, 1)
 })
 
 test('a rejected thread header restores per-session caching without replaying ordinary errors', async () => {

@@ -32,7 +32,9 @@ export function catalogOf({ models }) {
 function prefixKey(body, task, salt) {
   const identity = task.grant?.identity
   if (!salt || !identity || !task.cacheWorkspace || body.input[0]?.role !== 'developer') return task.cacheKey
-  const scope = [identity, task.cacheWorkspace, body.model, body.reasoning, body.tools]
+  // Match the conversation's cache group without changing the summary request.
+  const effort = task.cacheEffort === 'off' ? 'none' : task.cacheEffort
+  const scope = [identity, task.cacheWorkspace, body.model, effort ? { effort } : body.reasoning, body.tools]
   for (const item of body.input) {
     if (item.role !== 'developer') break
     scope.push(item)
